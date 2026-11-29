@@ -1301,12 +1301,19 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     const VkDeviceSize base_used = used;
     if (d16.mode && !reserve(&used, d16_alignment(d), d16_flag_bytes(&d16), &d16.flags_offset))
         d16.mode = D16_NONE;
-    r = ensure_buffer(d, used, usage, d16.mode ? NULL : step);
+    const char *flag_step = NULL;
+    r = ensure_buffer(d, used, usage, d16.mode ? &flag_step : step);
     if (r != VK_SUCCESS && d16.mode) {
-        d16_release(d);
-        d16.mode = D16_NONE;
+        const VkResult flag_result = r;
         used = base_used;
         r = ensure_buffer(d, used, usage, step);
+        if (r != VK_SUCCESS) return r;
+        // No commands have been recorded since reset. Only retire the
+        // comparison state once the draw can proceed without flag staging.
+        d16_release(d);
+        d16.mode = D16_NONE;
+        fprintf(stderr, "[nvn] D16 GPU diff disabled: %s with chunk flags failed (VkResult %d); using CPU readback\n",
+                flag_step, (int)flag_result);
     }
     if (r != VK_SUCCESS) return r;
     VkDescriptorSet sets[3];

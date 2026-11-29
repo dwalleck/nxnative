@@ -4,6 +4,35 @@
 // the last chunk is only 1024 bytes.
 enum { D16_WIDTH = 1536, D16_HEIGHT = 1367, D16_ROW_BYTES = 2 * D16_WIDTH, D16_PADDED_PITCH = D16_ROW_BYTES + 8 };
 
+static PFN_vkGetDeviceProcAddr d16_smoke_device_proc;
+static PFN_vkCreateBuffer d16_smoke_create_buffer;
+static size_t d16_smoke_staging_capacity;
+static unsigned d16_smoke_staging_failures;
+
+static VKAPI_ATTR VkResult VKAPI_CALL d16_smoke_fail_staging(VkDevice vk, const VkBufferCreateInfo *ci,
+                                                           const VkAllocationCallbacks *alloc, VkBuffer *out)
+{
+    // Only the shared staging buffer has vertex usage; leave the D16 mirrors alone.
+    const int staging = (ci->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0;
+    if (staging && d16_smoke_staging_failures) {
+        --d16_smoke_staging_failures;
+        return ci->size > d16_smoke_staging_capacity ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    const VkResult r = d16_smoke_create_buffer(vk, ci, alloc, out);
+    if (r == VK_SUCCESS && staging) d16_smoke_staging_capacity = (size_t)ci->size;
+    return r;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL d16_smoke_fault_device_proc(VkDevice vk, const char *name)
+{
+    PFN_vkVoidFunction proc = d16_smoke_device_proc(vk, name);
+    if (proc && !strcmp(name, "vkCreateBuffer")) {
+        d16_smoke_create_buffer = (PFN_vkCreateBuffer)proc;
+        return (PFN_vkVoidFunction)d16_smoke_fail_staging;
+    }
+    return proc;
+}
+
 static void d16_smoke_set(uint8_t *pixels, size_t pitch, VkOffset2D at, uint16_t value)
 {
     memcpy(pixels + (size_t)at.y * pitch + (size_t)at.x * sizeof value, &value, sizeof value);
@@ -15,7 +44,12 @@ static VkResult draw_d16_diff_smoke(const struct dm_m4_device *device,
     struct dm_m4_draw *draw = NULL;
     struct dm_m4_shader vs = {.stage = VK_SHADER_STAGE_VERTEX_BIT};
     uint8_t *pixels = NULL;
-    VkResult result = dm_m4_draw_create(&draw, device, requirements, step);
+    struct dm_m4_device fault_device = *device;
+    d16_smoke_device_proc = device->get_device_proc;
+    d16_smoke_staging_capacity = 0;
+    d16_smoke_staging_failures = 0;
+    fault_device.get_device_proc = d16_smoke_fault_device_proc;
+    VkResult result = dm_m4_draw_create(&draw, &fault_device, requirements, step);
     if (result != VK_SUCCESS) goto done;
     *step = "D16 GPU diff backend unavailable";
     if (!m4_draw_d16_stats(draw, NULL, NULL)) {
@@ -80,7 +114,8 @@ static VkResult draw_d16_diff_smoke(const struct dm_m4_device *device,
         .depth = {.format = VK_FORMAT_D16_UNORM, .width = D16_WIDTH, .height = D16_HEIGHT},
         .instance_count = 1,
     };
-    enum { UNCHANGED = 1, EXTERNAL_INPUT = 2, QUERY_ALIAS = 4, NO_ROWS = 8, NO_TOKEN = 16, PADDED = 32 };
+    enum { UNCHANGED = 1, EXTERNAL_INPUT = 2, QUERY_ALIAS = 4, NO_ROWS = 8, NO_TOKEN = 16, PADDED = 32,
+           FAIL_FLAG_STAGING = 64, FAIL_BASE_STAGING = 128 };
     static const struct {
         const char *name;
         VkOffset2D points[2];
@@ -90,7 +125,8 @@ static VkResult draw_d16_diff_smoke(const struct dm_m4_device *device,
     } cases[] = {
         // The first two stores straddle 4 KiB, yet are in the same texel row.
         {"D16 nonresident CPU comparison and seed", {{511, 257}}, 1, {256, 258}, 0, 1, 0},
-        {"D16 resident change on the other side of 4 KiB", {{512, 257}}, 1, {257, 259}, 0, 0, 1},
+        {"D16 resident comparison survives both staging allocation failures", {{512, 257}}, 1, {257, 259},
+         FAIL_FLAG_STAGING | FAIL_BASE_STAGING, 0, 1},
         {"D16 resident same-value store reports no writes", {{512, 257}}, 1, {0}, UNCHANGED, 0, 1},
         {"D16 resident sparse stores preserve holes inside the row bounds", {{17, 319}, {1019, 485}}, 2, {318, 487}, 0, 0, 1},
         {"D16 resident store in the partial final chunk", {{1535, 1366}}, 1, {1366, 1367}, 0, 0, 1},
@@ -102,6 +138,9 @@ static VkResult draw_d16_diff_smoke(const struct dm_m4_device *device,
         {"D16 without an output token stays on CPU", {{31, 52}}, 1, {52, 54}, NO_TOKEN, 0, 0},
         {"D16 padded target reports texel rows and preserves padding", {{5, 5}, {111, 111}}, 2, {5, 112}, PADDED, 0, 0},
         {"D16 padded resident same-value store stays on CPU", {{111, 111}}, 1, {0}, PADDED | UNCHANGED, 0, 0},
+        {"D16 tight target reseeds after padded targets", {{13, 71}}, 1, {70, 72}, 0, 1, 0},
+        {"D16 failed flag staging uses CPU comparison when base staging succeeds", {{19, 91}}, 1, {90, 92},
+         FAIL_FLAG_STAGING, 0, 0},
     };
     uint64_t sequence = 0, seeds = 0, hits = 0;
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
@@ -147,11 +186,35 @@ static VkResult draw_d16_diff_smoke(const struct dm_m4_device *device,
             vertices[p][1] = (2.f * (float)at.y + 1.f) / D16_HEIGHT - 1.f;
             vertices[p][2] = 0.f;
             vertices[p][3] = 1.f;
-            d16_smoke_set(expected, pitch, at, 0);
+        }
+        if (flags & FAIL_FLAG_STAGING) {
+            // Fill the current capacity exactly with the plane and vertex span.
+            // Only the added flags require growth; the base retry restores the old size.
+            info.vertex_zero_tail[0] = d16_smoke_staging_capacity - bytes - info.vertices[0].size;
+            d16_smoke_staging_failures = flags & FAIL_BASE_STAGING ? 2u : 1u;
+        }
+        if (flags & FAIL_BASE_STAGING) {
+            result = dm_m4_draw_submit(draw, &info, step);
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY || !*step || strcmp(*step, "create draw staging buffer") ||
+                d16_smoke_staging_failures || memcmp(pixels, expected, bytes) || !no_attachment_writes(&writes)) {
+                *step = "D16 failed base staging returns its error without publishing the draw";
+                result = VK_ERROR_UNKNOWN;
+                goto done;
+            }
+            // Reallocate staging without the padding and retry the same resident draw.
+            info.vertex_zero_tail[0] = 0;
         }
         result = dm_m4_draw_submit(draw, &info, step);
+        info.vertex_zero_tail[0] = 0;
         if (result != VK_SUCCESS) goto done;
         *step = cases[i].name;
+        if (d16_smoke_staging_failures) {
+            fputs("D16 smoke: missed staging allocation failure\n", stderr);
+            result = VK_ERROR_UNKNOWN;
+            goto done;
+        }
+        for (unsigned p = 0; p < cases[i].count; ++p)
+            d16_smoke_set(expected, pitch, cases[i].points[p], 0);
         if (memcmp(pixels, expected, bytes)) {
             fputs("D16 smoke: plane contents differ\n", stderr);
             result = VK_ERROR_UNKNOWN;
@@ -166,7 +229,13 @@ static VkResult draw_d16_diff_smoke(const struct dm_m4_device *device,
             goto done;
         }
         uint64_t next_seeds, next_hits;
-        m4_draw_d16_stats(draw, &next_seeds, &next_hits);
+        const int available = m4_draw_d16_stats(draw, &next_seeds, &next_hits);
+        const int disabled = (flags & (FAIL_FLAG_STAGING | FAIL_BASE_STAGING)) == FAIL_FLAG_STAGING;
+        if (available == disabled) {
+            fputs("D16 smoke: unexpected comparison availability\n", stderr);
+            result = VK_ERROR_UNKNOWN;
+            goto done;
+        }
         if (next_seeds != seeds + cases[i].seeds || next_hits != hits + cases[i].hits) {
             fprintf(stderr, "D16 smoke: seeds %llu, hits %llu (expected %llu, %llu)\n",
                     next_seeds, next_hits, seeds + cases[i].seeds, hits + cases[i].hits);
