@@ -98,7 +98,11 @@ Each is a measurement, not an argument, and each gates the milestone named besid
 3. **Can the guest block use Horizon's commit, protection and alias operations?** M2 verified heap commit/decommit, RELRO, and `MapPhysicalMemory` on Windows. M3 implements exclusive stack moves (`MapMemory`/`UnmapMemory`); shared memory remains open.
 4. **Can Windows preserve guest scheduling semantics?** Measure priority handoffs and spin-gate latency in M3, including an affinity-controlled run.
 5. **Which Apple-API call sites are semantically load-bearing** as opposed to mechanical? A pass over the 157 files, sorting them into "shim", "rewrite", and "rethink". Gates M2 and M3.
-6. **Does the guest-visible save behavior survive the Windows file model?** The native fixture checks transactional commit and rollback, and the game mounts its save and temporary storage. In-game save/load remains open.
+6. **Does the guest-visible save behavior survive the Windows file model?** The native fixture checks transactional commit and rollback. The game mounts its save and temporary storage and loads an existing forest slot to verified movement on N1X. Saving from gameplay and the empty-save opening-to-control transition remain unverified.
+
+## Performance: the workbook
+
+A verified forest present still takes seconds. The [N1X performance workbook](n1x-performance-workbook.md) records open questions, the cheapest evidence that answers each (archive, native fixture, one leg, or a paired route), what counts as a pass, and candidate dispositions. Record general findings in the corresponding subsystem reference and scene measurements in the game note.
 
 ## Plan
 
@@ -268,6 +272,19 @@ python scripts/windows_checkpoint.py run --host "$env:DM_WINARM64_M2_DIR\m2_host
 ```
 
 The runner backs up the database, creates `input.txt` **before** starting the player and sends the file-select inputs. It checks for the successful open of `save:/slot_03/progress.sav` and the first mesh submission; neither establishes gameplay. From another terminal run `python scripts/windows_checkpoint.py status --run-dir "$run"` using the **same absolute run path**. Check the last accepted present and its age, foreground state and HID acknowledgment before sending more input. Leave at least 5 GiB of physical memory and commit available; the runner stops its player if either reserve falls below that limit.
+
+**Title preflight:** use the same candidate host, shaders and copied-save source as the overnight run. In the command above, replace `--overlay-capture` with `--title-reference "$env:WORK\windows-title-screen.png" --title-preflight --timeout 650`. This mode sends no input. It needs Pillow and the verified, full 16:9 English empty-save menu screenshot (outside the repository). It compares the logo and the Options lettering, not the animated movie or the entire frame. Success preserves `title-p<N>.ppm` in the run directory. Inspect that actual image; a timeout, a present count or a merely nonblack image is not a title pass.
+
+**Movement evidence:** use a new run directory and replace `--title-preflight` with `--movement-capture` (set `--timeout` separately for the overnight window). Keep `--title-reference` so no scripted A press is sent before the menu capture. `status.json` distinguishes `title_menu`, `slot_open` and `save_loaded_first_mesh`. Without a reference the historical checkpoint still sends A at its recorded frame numbers; use that mode for reproducing old comparisons, not for proving title visibility.
+
+After load, inspect the bounded numbered images in `post-load-frames/`. Once a **retained** present shows Link in a recognizable scene, write that present number as ASCII to `movement.arm` in the run directory. A person or supervising agent must make this visual decision; the monitor will not arm on a loading icon. Use the movement record in `status.json` to find the neutral, directional and released samples and their corresponding images. `ready_for_review` is evidence to inspect, not a gameplay pass. Compare Link with nearby scenery before, during and after input. A camera pan or an acknowledged stick alone is not movement proof.
+
+For a scripted `LUp` hold, the guest HID press must report `sticks=(0,32767,0,0)` and `buttons=0x20000` (the Npad left-stick-up bit); the matching release returns all zeros. A valid press and release establish delivery even if too few presents arrived during the hold to verify movement visually.
+Use `--movement-hold-seconds 120` when a 30-second hold is too short to capture three held presents. This changes the requested hold, not the evidence requirements.
+
+For an unattended run, check `status.json` → `session` for foreground and Windows lock-state transitions. The stall trace also records the last observed session state at its trigger. “Unknown” is not “locked,” and loss of focus alone does not establish a suspended game. If frames still arrive but remain black, use a separate `--overlay-capture` run to measure the pane; do not enable per-draw profiling for movement acceptance.
+
+**Neutral forest performance:** keep `--title-reference` and replace `--title-preflight` (or `--movement-capture`) with `--performance-reference "$env:WORK\visible-forest.png" --performance-frames 6`. Use a visually verified full 16:9 image of the same saved forest view, with Link, the forest backdrop and red heart HUD visible. Keep the player in the foreground and Windows unlocked; do not append controls or arm movement. After the exact save open and first mesh, the runner requires both a backdrop and HUD match on every consecutive accepted present. Six frames include the anchor and yield five intervals (allowed range: 2–64 frames). Success stops the player with `performance_window_captured`; `status.json` → `performance.frames` records the present number, capture timestamp, interval, session observation, match scores and path to each retained PPM. `--performance-no-progress-seconds` (default 600) bounds the wait for title, load and visible scene; the first post-load black fade and return to nonblack may each renew it once, not indefinitely. After a 15-second launch grace, a continuously unfocused, locked or unknown session stops the run after at most 120 seconds; failure to extend the verified window after its first anchor has the same cap. Both caps honor a shorter no-progress setting, and `--timeout` still caps the whole run. For the recorded slow N1X load, use `--performance-no-progress-seconds 1350 --timeout 7200` and keep focus on the player throughout.
 
 `build_host.cmd` produces the optimized player, its matching `m2_host.pdb` and `m2_cpu_trace.exe` together. The runner watches an in-memory count of **accepted Vulkan presents**, not the age of the sampled log or screenshot. After the first present, a 30-second gap triggers one short process-wide CPU sample. Use `--stall-seconds N` to change the cutoff, or `0` to disable profiling (including when using a preserved player without symbols). The guard and timeout remain active while sampling.
 
@@ -449,7 +466,19 @@ The stage/key lines report completed Vulkan submissions, not merely shader loads
 
 #### Time a present
 
-`DM_M4_PHASES=1` prints one `[m4 phase]` line per presented frame with the time spent in each replay phase — `submit`, the fence `wait`, target `readback`, the render-target `diff`, guest `writeback` and texture `deswizzle` — the bytes each moved, and the frame's draw count. It is off by default: the QPC calls and a log line per present are not free. The checkpoint runner strips every `DM_*` it inherits, so pass it through with `--env DM_M4_PHASES=1`.
+`DM_M4_PHASES=1` prints one `[m4 phase]` line per presented frame with the time spent in each replay phase — the whole draw submit (`draw`), its preparation and recording halves, the queue `submit`, the fence `wait`, the submission's GPU time from a timestamp pair (`gpu`), target `readback`, the render-target `diff`, guest `writeback` and texture `deswizzle` — the bytes each moved, and the frame's draw count. `record` contains `diff` and `readback`, which are recorded inside it. It is off by default: the QPC calls, the timestamp pair and a log line per present are not free. The checkpoint runner strips every `DM_*` it inherits, so pass it through with `--env DM_M4_PHASES=1`.
+
+The sampled-image counters distinguish first allocations (`sample_image_allocated`), incompatible images replaced (`sample_image_replaced`), and replacements avoided by reusing a compatible inactive allocation (`sample_image_replacement_avoided`). The last case still uploads the new texture's bytes; it is not a content-cache hit. Compare counts and `prep` time on matched visible frames, excluding focus or sleep gaps.
+
+`sample_depth_alias_shared` counts bindings, not allocations: a second shadow texture registration selected the same active read-only image. The decoder, backing span, generation, layout, and Vulkan view must agree. Pending uploads then read the same source; an active image carried over from a prior draw must still match its saved bytes. An inactive image never qualifies by address alone. The descriptors retain their own samplers.
+
+`sample_reused_bytes` and `sample_compared_bytes` count the encoded bytes requested on each validation path (one side of a comparison, not measured memory traffic). Each resident sampled image needs one successful byte comparison before it can reuse that result. Windows write-watch tracks CPU stores to the guest reservation; overlapping checks retain each other's dirty-page evidence. A remap, a changed or uncertain GPU-writer generation, any dirty covering page, or an unavailable token forces a byte comparison. Spans smaller than one page always compare. Read-only Vulkan submissions do not invalidate the proof; shaders allowed to write imported guest memory do, even when their writes turn out to be elsewhere.
+
+`diff` times the CPU search after the readback fence. For tightly packed single-plane targets of at least 4 MiB, it skips matching 64 KiB groups with NEON, then refines the two ends to the original 4 KiB copy boundaries. The last group may be short. Padded rows and depth formats with undefined X8 bits keep their texel-aware comparisons.
+
+`writeback_bytes` counts the logical payload of changed guest planes. `writeback_skipped_bytes` counts the part of that payload the tiled writer did not have to visit. For eligible single-plane attachments, fenced Vulkan readback reports the first and last changed rows. If the encoded guest backing is still unchanged since staging, writeback visits only the intersecting eight-row tile bands. Missing bounds, an intervening writer, or an unsupported layout keep the whole-plane path. Neither counter measures physical memory traffic.
+
+`attachment_validation_skipped_bytes` measures logical retained-input bytes excluded **before** the draw by write-watch bounds. This is separate from the writeback counter after the fence. Streamed attachments round the checked range out to whole block-linear tile bands; encoded snapshots compare bytes directly.
 
 `DM_M4_TARGET_DIFF=0` is a diagnostic A/B, not a fix: every render target plane reports itself as changed, so the diff is replaced by a whole-plane writeback. The guest still receives every byte; the work moves from compare to copy.
 
@@ -460,7 +489,7 @@ The phases do not cover the frame. Recording, uploads and driver time outside th
 After `build_host.cmd`, in the ARM64 build scratch directory, set `DM_VK_SHADERS` to the offline library and run [the smoke](../dm/windows/tools/m4_shader_smoke.c):
 
 ```bat
-cl /nologo /std:c11 /O2 /W4 /WX /I "%REPO%\dm\third_party\vulkan-headers\include" "%SRC%\m4_shader_smoke.c" m4_draw.obj m4_window.obj m4_shader.obj m4_pipeline.obj /link User32.lib
+cl /nologo /std:c11 /O2 /W4 /WX /I "%REPO%\dm\third_party\vulkan-headers\include" "%SRC%\m4_shader_smoke.c" m4_draw.obj m4_window.obj m4_shader.obj m4_pipeline.obj m4_overlay.obj m4_phase.obj nvn_tex.obj nvn_deswizzle.obj /link User32.lib
 m4_shader_smoke.exe "%DM_VK_SHADERS%"
 ```
 
@@ -486,6 +515,33 @@ For the captured Ocarina BC4 encoder, select `a8c283db8ac41d16` and `956eede855c
 For a windowed run, set `DM_CAPTURE_DIR` to an existing, writable directory reserved for that run. The Windows Vulkan host writes `m4-latest.ppm` on accepted present 1 and every 60th accepted present thereafter, replacing the file atomically. Move the file aside to capture the next accepted present without waiting for the periodic snapshot. It stores top-down RGB from the guest upload before any swapchain scaling, with the presentation sequence and source byte order (RGBA8 or BGRA8) in the PPM comment and the upload dimensions in its header. This works independently of desktop occlusion. Unset the variable to disable capture.
 
 **Exit evidence:** inspect the captured menu, not just black startup frames, a successful present or a fixture. For subsequent gameplay bring-up, keep the title screen as the known-good starting point.
+
+#### Screening a forest experiment before a timed pair
+
+Use the campaign's **external** work directory (`%FOREST%`, containing `harness`, `runs` and `builds`) and its Python environment. The following commands do not require a new capture:
+
+```bat
+python scripts\windows_shadow_replay.py --root "%FOREST%" --overlay "%FOREST%\extension-4h-01\alias-next" --output "%FOREST%\retro-shadow-replay"
+python scripts\windows_forest_campaign.py "%FOREST%\RetroBand" status
+```
+
+The first command uses the real Windows GPU without creating a surface. It rebuilds the Ticket parent and a candidate overlay from verified sources on first use; later runs verify the cached executables and codec. Each run keeps both logs and `result.json`. Check the depth bytes on the distinct-registration draw and the readbacks after dirty and recommitted backing. Replay duration is not save-load or frame time.
+
+For per-range attribution, build a **separate** diagnostic host with `scripts/windows_texture_trace.py build --parent <TicketFour> --parent-identity <pinned-sha256-of-identity.json> --out <new-directory> --vcvars <vcvarsarm64.bat> --llvm-bin <clangarm64-bin>`. Keep its `provenance.json`. Pass `--observer-build <that-directory>` to the shadow replay to compare the observer's fenced copy counts against Vulkan. Its offscreen stream uses draw boundaries, **not** gameplay presents.
+
+On a real route use the diagnostic executable with the pinned launcher's `--diagnostic --env DM_M4_TICKET_SIDECAR=<new-absolute-file>`. Do not use this binary for timing. Run `scripts/windows_texture_trace.py reduce --sidecar <file> --provenance <provenance.json> --console <host.log> --first <present> --last <present> --output <new-report.json>`. The TSV identifies the backing range and both registrations. Count completed copies and bytes, not successful clean probes. Partial coverage is explicitly unknown; ordinary interleaved console lines are not a replacement for a missing seal.
+
+Use `scripts/forest_calibration.py` offline to separate an isolated neutral-frame rejection from a persistent scene change. Pass `--archive`, the pinned `--verifier` (`checkpoint_performance.py` used by the timing worker), `--control-host` (original D16), at least three independent `--control` run directories, and a new `--out` directory outside the campaign. Supply disputed run directories with `--candidate`; these may include rejected original-control runs. The newest complete control is held out. `report.json` records its false rejections, challenges, and the original verdicts. Images under `rejects` show the nearest reference, neighbors and absolute difference. Even `advisory_validated` does not change the live gate or rescue a rejected timing leg.
+
+For a new timing comparison, use a **new directory**. `--reference` is a qualified original D16 run of the same route. Omit `--accept` to start fresh, or import only an already-qualified chronological prefix; `--rejected ID` records the stopped attempt at the next leg without accepting it.
+
+```bat
+python scripts\windows_forest_campaign.py "%FOREST%\BandPair" init --root "%FOREST%" --variant Band --reference FourHrBand1B --accept FourHrBand1B --accept FourHrBand2N
+python scripts\windows_forest_campaign.py "%FOREST%\BandPair" resume --minutes 90
+python scripts\windows_forest_campaign.py "%FOREST%\BandPair" pause
+```
+
+`init` does not start a player. `resume` is the only public command that can launch one. It preserves the original control/candidate/candidate/control order and the existing supervisor's foreground, session, seven-HUD-frame and thirty-interval checks. `pause` may be called from a second terminal; use `status` to distinguish a requested pause from a stopped leg. A rejected leg needs diagnosis and an explicit `--retry-note` before retry; an expired cutoff needs a new `--minutes`. `abba.json` and `decision.json` describe a complete comparison, not automatic promotion.
 
 ### M5 — Parity with the Mac
 

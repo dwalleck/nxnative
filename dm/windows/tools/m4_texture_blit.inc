@@ -139,7 +139,7 @@ VkResult dm_m4_texture_blit(struct dm_m4_draw *d, const struct dm_m4_blit_plane 
     image_barrier(d, dst, write, read, transfer, transfer, write_access, read_access);
     // The image barriers order the two transfer uses of this same staging range.
     d->CmdCopyImageToBuffer(d->cmd, dst->image, read, d->buffer, 1, &copies[1]);
-    r = finish_recording(d, capacity, transfer, write_access, step);
+    r = finish_recording(d, capacity, transfer, write_access, 0, step);
     if (r == VK_SUCCESS) planes[1].transfer(planes[1].context, 1, d->mapped);
     return r;
 }

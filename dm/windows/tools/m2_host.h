@@ -57,9 +57,11 @@ void dm_service_free(void *ptr, size_t size);
 uint32_t dm_ipc_connect(const char *guest_port, uint32_t *handle, int trace);
 int dm_ipc_close(uint32_t handle);
 uint32_t dm_ipc_send(uint32_t handle, void *buffer, int trace);
+// A point-in-time accessibility check, not a pin across VM changes.
 int dm_guest_range(const void *ptr, size_t size, int write);
 // Positive access proofs may be reused at the same epoch, for the same span
-// and permissions. GPU callers also hold the replay lock through submission.
+// and permissions. A zero epoch is not reusable. GPU callers also hold the
+// replay lock through submission.
 uint64_t dm_guest_access_generation(void);
 // Bracket protection/decommit with replay exclusion. The begin waits for
 // outstanding draws and releases any Vulkan imports that borrow this range.

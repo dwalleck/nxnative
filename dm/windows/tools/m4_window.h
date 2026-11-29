@@ -40,6 +40,7 @@ struct dm_m4_device {
     VkBool32 full_draw_index_uint32;
     VkBool32 null_descriptor;
     VkDeviceSize host_import_alignment; // zero if coherent host import cannot be attempted
+    uint32_t timestamp_valid_bits;
 };
 
 // All window operations run on the thread that calls create. Pass NULL for the
@@ -58,6 +59,8 @@ const struct dm_m4_device *dm_m4_window_get_device(const struct dm_m4_window *wi
 // Pumps this window's messages. Returns 0 after close; call this even when no
 // guest frames are ready, then destroy on the same thread.
 int dm_m4_window_poll(struct dm_m4_window *window);
+// First close message observed by the owner thread, or NULL while open.
+const char *dm_m4_window_close_reason(const struct dm_m4_window *window);
 
 // Present top-down, byte-interleaved RGBA or BGRA8 (R8G8B8A8/B8G8R8A8 UNORM or
 // SRGB). These are display-encoded channel bytes, not a linear-light conversion.

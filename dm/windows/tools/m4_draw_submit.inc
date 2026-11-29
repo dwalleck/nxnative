@@ -1,4 +1,4 @@
-enum { TARGET_READBACK_CHUNK = 4096 };
+enum { TARGET_READBACK_CHUNK = 4096, TARGET_SCAN_GROUP = 16, TARGET_WIDE_MIN_BYTES = 4u << 20 };
 
 struct draw_target_range {
     size_t first, end; // Bytes for a tight plane, rows otherwise; end == 0 means full copy.
@@ -16,6 +16,11 @@ struct draw_target {
     VkAccessFlags read, write;
 };
 
+struct draw_target_masks {
+    uint32_t colors;
+    VkImageAspectFlags depth_stencil;
+};
+
 static int stencil_may_write(const VkStencilOpState *s)
 {
     // All supported stencil planes are S8.
@@ -26,9 +31,9 @@ static int stencil_may_write(const VkStencilOpState *s)
 
 // Called after pipeline validation and only when rasterization can cover samples.
 // These states are static in the Vk pipeline; do not infer fragment outputs.
-static struct dm_m4_draw_attachment_writes target_writes(const struct dm_m4_draw_info *info)
+static struct draw_target_masks target_writes(const struct dm_m4_draw_info *info)
 {
-    struct dm_m4_draw_attachment_writes writes = {0};
+    struct draw_target_masks writes = {0};
     const VkFormat format = info->depth.format;
     const VkPipelineDepthStencilStateCreateInfo *zs = info->pipeline.depth_stencil;
     const int have_depth = format != VK_FORMAT_UNDEFINED && format != VK_FORMAT_S8_UINT;
@@ -197,13 +202,18 @@ static void upload_target(struct dm_m4_draw *d, const struct dm_m4_draw_attachme
                   VK_PIPELINE_STAGE_TRANSFER_BIT, t->stage, VK_ACCESS_TRANSFER_WRITE_BIT, t->read | t->write);
 }
 
-static void readback_target(struct dm_m4_draw *d, const struct draw_target *t)
+static void target_readback_layout(struct dm_m4_draw *d, const struct draw_target *t)
 {
     // An upload may have read the same staging range and written texels
     // outside the render area. Include these transfer accesses.
     image_barrier(d, t->image, t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                   t->stage | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                   t->write | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+}
+
+static void readback_target(struct dm_m4_draw *d, const struct draw_target *t)
+{
+    target_readback_layout(d, t);
     const VkBufferImageCopy *copies;
     const uint32_t count = target_copies(t, t->store, &copies);
     d->CmdCopyImageToBuffer(d->cmd, t->image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->buffer, count, copies);
@@ -253,6 +263,23 @@ static int target_plane_changed(const struct dm_m4_draw *d, const struct draw_tr
     return changed;
 }
 
+// Most of a large depth atlas is unchanged. Reduce four independent NEON
+// accumulators once per group, rather than testing equality every cache line.
+static int target_group_equal(const uint8_t *a, const uint8_t *b, size_t bytes)
+{
+    uint8x16_t x = vdupq_n_u8(0), y = x, z = x, w = x;
+    while (bytes >= 64) {
+        x = vorrq_u8(x, veorq_u8(vld1q_u8(a),      vld1q_u8(b)));
+        y = vorrq_u8(y, veorq_u8(vld1q_u8(a + 16), vld1q_u8(b + 16)));
+        z = vorrq_u8(z, veorq_u8(vld1q_u8(a + 32), vld1q_u8(b + 32)));
+        w = vorrq_u8(w, veorq_u8(vld1q_u8(a + 48), vld1q_u8(b + 48)));
+        a += 64;
+        b += 64;
+        bytes -= 64;
+    }
+    return !vmaxvq_u8(vorrq_u8(vorrq_u8(x, y), vorrq_u8(z, w))) && (!bytes || !memcmp(a, b, bytes));
+}
+
 static int plan_target_range_impl(const struct dm_m4_draw *d, const struct draw_transfer *t, const void *input,
                              int depth24, struct draw_target_range *partial)
 {
@@ -266,12 +293,28 @@ static int plan_target_range_impl(const struct dm_m4_draw *d, const struct draw_
 
     // Find the two ends without rescanning the equal prefix or inspecting
     // the middle of a dense change. For padded inputs, compare only texels.
-    size_t first = 0;
-    while (first < count && target_span_equal(returned + first * step, original + first * pitch,
+    size_t first = 0, last = count - 1;
+    if (tight && !depth24 && bytes >= TARGET_WIDE_MIN_BYTES) {
+        // Skip equal 64 KiB groups. The ordinary search below refines their
+        // two dirty neighbors to the same 4 KiB bounds, including a short tail.
+        const size_t group = TARGET_SCAN_GROUP * TARGET_READBACK_CHUNK;
+        const size_t final_group = (bytes - 1) / group;
+        size_t lo = 0, hi = final_group;
+        while (target_group_equal(returned + lo * group, original + lo * group,
+                                  lo == final_group ? bytes - lo * group : group)) {
+            if (lo == final_group) return 0;
+            ++lo;
+        }
+        while (hi > lo && target_group_equal(returned + hi * group, original + hi * group,
+                                              hi == final_group ? bytes - hi * group : group))
+            --hi;
+        first = lo * TARGET_SCAN_GROUP;
+        if (hi != final_group) last = (hi + 1) * TARGET_SCAN_GROUP - 1;
+    }
+    while (first <= last && target_span_equal(returned + first * step, original + first * pitch,
                                                first == count - 1 ? tail : step, depth24))
         ++first;
-    if (first == count) return 0;
-    size_t last = count - 1;
+    if (first > last) return 0;
     while (last > first && target_span_equal(returned + last * step, original + last * pitch,
                                              last == count - 1 ? tail : step, depth24))
         --last;
@@ -297,6 +340,8 @@ static int target_download_aliases(const struct dm_m4_draw *d, const struct dm_m
             return 1;
     return 0;
 }
+
+#include "m4_draw_d16.inc"
 
 static int plan_target_range(const struct dm_m4_draw *d, const struct draw_transfer *t, const void *input,
                              int depth24, struct draw_target_range *partial)
@@ -331,6 +376,21 @@ static VkImageAspectFlags changed_target_aspects(const struct dm_m4_draw *d, con
     return changed;
 }
 
+static void publish_target_rows(const struct draw_target *t, struct dm_m4_draw_rows *rows)
+{
+    size_t end = t->partial.end;
+    if (!end) return;
+    size_t first = t->partial.first;
+    const struct draw_transfer *p = &t->pixels;
+    if (p->row == p->pitch) {
+        // Tight readback bounds are byte chunks, not necessarily whole rows.
+        first /= p->row;
+        end = (end - 1) / p->row + 1;
+    }
+    if (first || end != p->rows)
+        *rows = (struct dm_m4_draw_rows){(uint32_t)first, (uint32_t)end};
+}
+
 static void download_target_impl(struct dm_m4_draw *d, const struct dm_m4_draw_attachment *src,
                                  const struct draw_target *t, VkImageAspectFlags aspects)
 {
@@ -357,7 +417,16 @@ static void download_target(struct dm_m4_draw *d, const struct dm_m4_draw_attach
     const uint64_t start = m4_phase_ticks();
     download_target_impl(d, src, t, aspects);
     m4_phase_add(M4_PHASE_READBACK, start);
-    m4_phase_bytes(M4_BYTES_READBACK, (uint64_t)t->pixels.rows * t->pixels.row);
+    const struct draw_transfer *p = &t->pixels;
+    uint64_t copied = 0;
+    if (t->partial.end) {
+        copied = (t->partial.end - t->partial.first) * (p->row == p->pitch ? 1 : p->row);
+    } else {
+        if (aspects & t->copies[0].imageSubresource.aspectMask) copied = (uint64_t)p->rows * p->row;
+        if (t->copy_count == 2 && (aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
+            copied += (uint64_t)t->stencil.rows * t->stencil.row;
+    }
+    m4_phase_bytes(M4_BYTES_READBACK, copied);
 }
 
 static void complete_target(const struct dm_m4_draw_attachment *src, const struct draw_target *t)
@@ -759,11 +828,16 @@ static VkResult begin_recording(struct dm_m4_draw *d, const char **step)
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     VkResult r = d->BeginCommandBuffer(d->cmd, &begin);
-    return r == VK_SUCCESS ? r : failure(step, "begin staged Vulkan commands", r);
+    if (r != VK_SUCCESS) return failure(step, "begin staged Vulkan commands", r);
+    if (d->gpu_time) {
+        d->CmdResetQueryPool(d->cmd, d->gpu_time, 0, 2);
+        d->CmdWriteTimestamp(d->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->gpu_time, 0);
+    }
+    return VK_SUCCESS;
 }
 
-static VkResult finish_recording(struct dm_m4_draw *d, VkDeviceSize used,
-                                 VkPipelineStageFlags write_stages, VkAccessFlags write_access, const char **step)
+static VkResult finish_recording(struct dm_m4_draw *d, VkDeviceSize used, VkPipelineStageFlags write_stages,
+                                 VkAccessFlags write_access, uint32_t shader_bindings, const char **step)
 {
     if (write_access) {
         const VkMemoryBarrier host_read = {
@@ -771,6 +845,7 @@ static VkResult finish_recording(struct dm_m4_draw *d, VkDeviceSize used,
         };
         d->CmdPipelineBarrier(d->cmd, write_stages, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_read, 0, NULL, 0, NULL);
     }
+    if (d->gpu_time) d->CmdWriteTimestamp(d->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d->gpu_time, 1);
     VkResult r = d->EndCommandBuffer(d->cmd);
     if (r != VK_SUCCESS) return failure(step, "end staged Vulkan commands", r);
     const VkDevice vk = d->device->device;
@@ -786,10 +861,16 @@ static VkResult finish_recording(struct dm_m4_draw *d, VkDeviceSize used,
     const VkSubmitInfo submission = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &d->cmd,
     };
+    // Imported host writes bypass CPU write tracking. Publish before the
+    // queue can execute them; overlapping replay contexts share the gate.
+    const int imported_write = (write_access & VK_ACCESS_SHADER_WRITE_BIT) && shader_bindings &&
+                               gmem_may_write_import(d, shader_bindings);
+    if (imported_write) texture_gpu_write_begin();
     uint64_t phase_start = m4_phase_ticks();
     r = d->QueueSubmit(d->device->queue, 1, &submission, d->fence);
     m4_phase_add(M4_PHASE_SUBMIT, phase_start);
     if (r != VK_SUCCESS) {
+        if (imported_write) texture_gpu_write_end(0);
         d->queue_error = r;
         return failure(step, "submit staged commands to Vulkan queue", r);
     }
@@ -797,11 +878,20 @@ static VkResult finish_recording(struct dm_m4_draw *d, VkDeviceSize used,
     phase_start = m4_phase_ticks();
     r = d->WaitForFences(vk, 1, &d->fence, VK_TRUE, UINT64_MAX);
     m4_phase_add(M4_PHASE_WAIT, phase_start);
+    if (imported_write) texture_gpu_write_end(r == VK_SUCCESS);
     if (r != VK_SUCCESS) {
         d->queue_error = r;
         return failure(step, "wait for staged Vulkan fence", r);
     }
     d->in_flight = 0;
+    if (d->gpu_time) {
+        uint64_t stamps[2];
+        if (d->GetQueryPoolResults(vk, d->gpu_time, 0, 2, sizeof stamps, stamps, sizeof stamps[0],
+                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const uint64_t mask = UINT64_MAX >> (64 - d->device->timestamp_valid_bits);
+            m4_phase_gpu((double)((stamps[1] - stamps[0]) & mask) * (double)d->limits.timestampPeriod / 1e6);
+        }
+    }
     if (write_access && !d->coherent) {
         r = d->InvalidateMappedMemoryRanges(vk, 1, &mapped);
         if (r != VK_SUCCESS) return failure(step, "invalidate staged Vulkan readback", r);
@@ -1087,9 +1177,11 @@ static void bind_indices(struct dm_m4_draw *d, const struct dm_m4_draw_info *inf
 VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *info, const char **step)
 {
     if (step) *step = NULL;
-    if (info && info->attachment_writes) *info->attachment_writes = (struct dm_m4_draw_attachment_writes){0};
+    struct dm_m4_draw_attachment_writes *out = info ? info->attachment_writes : NULL;
+    if (out) *out = (struct dm_m4_draw_attachment_writes){0};
     if (!d || !info) return failure(step, "draw submit arguments", VK_ERROR_INITIALIZATION_FAILED);
     m4_phase_draw();
+    const uint64_t prep_start = m4_phase_ticks();
     VkResult r = reset_recording(d, step);
     if (r != VK_SUCCESS) return r;
     const int mesh = info->ms.shader != NULL;
@@ -1166,7 +1258,7 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     // Still issue the draw for pre-raster and shader storage side effects.
     const int rasterize = !info->pipeline.rasterization->rasterizerDiscardEnable &&
                           info->scissor.extent.width && info->scissor.extent.height;
-    struct dm_m4_draw_attachment_writes writes = {0};
+    struct draw_target_masks writes = {0};
     if (rasterize) writes = target_writes(info);
     struct draw_target colors[DM_M4_NVN_COLOR_TARGETS], z;
     for (uint32_t i = 0; i < color_count; ++i) {
@@ -1179,12 +1271,15 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
         r = prepare_target(d, &d->colors[i], src, 0, blend, 0, store, &used, &colors[i], step);
         if (r != VK_SUCCESS) return r;
     }
+    struct d16_readback d16 = {0};
     if (depth) {
         if (info->depth.width < extent.width || info->depth.height < extent.height)
             return failure(step, "depth/stencil attachment is smaller than render area", VK_ERROR_INITIALIZATION_FAILED);
         const VkImageAspectFlags load = rasterize ? depth_stencil_load(info, writes.depth_stencil) : 0;
+        const VkDeviceSize before_depth = used;
         r = prepare_target(d, &d->depth, &info->depth, 1, 0, load, writes.depth_stencil, &used, &z, step);
         if (r != VK_SUCCESS) return r;
+        d16_plan(d, info, &z, writes.colors, before_depth, &used, &d16);
     }
     VkDeviceSize vertex_offsets[DM_M4_NVN_VERTEX_SLOTS];
     const VkPipelineVertexInputStateCreateInfo *v = info->pipeline.vertex_input;
@@ -1203,7 +1298,16 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
                 return failure(step, "vertex geometry staging size overflow", VK_ERROR_OUT_OF_HOST_MEMORY);
         }
     }
-    r = ensure_buffer(d, used, usage, step);
+    const VkDeviceSize base_used = used;
+    if (d16.mode && !reserve(&used, d16_alignment(d), d16_flag_bytes(&d16), &d16.flags_offset))
+        d16.mode = D16_NONE;
+    r = ensure_buffer(d, used, usage, d16.mode ? NULL : step);
+    if (r != VK_SUCCESS && d16.mode) {
+        d16_release(d);
+        d16.mode = D16_NONE;
+        used = base_used;
+        r = ensure_buffer(d, used, usage, step);
+    }
     if (r != VK_SUCCESS) return r;
     VkDescriptorSet sets[3];
     r = prepare_descriptor_sets(d, stages, stage_count, counts, sets, step);
@@ -1217,6 +1321,7 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
         r = d->CreateQueryPool(d->device->device, &query, NULL, &d->occlusion);
         if (r != VK_SUCCESS) return failure(step, "create samples-passed query", r);
     }
+    if (d16.mode) d16_prepare(d, &z, &d16);
     r = begin_recording(d, step);
     if (r != VK_SUCCESS) return r;
     if (info->samples_passed) d->CmdResetQueryPool(d->cmd, d->occlusion, 0, 1);
@@ -1250,7 +1355,10 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     const int have_z = depth && info->depth.format != VK_FORMAT_S8_UINT;
     const int have_stencil = depth && has_stencil(info->depth.format);
     VkRenderingAttachmentInfoKHR depth_info, stencil_info;
-    if (depth) upload_target(d, &info->depth, &z);
+    if (depth) {
+        d->d16.token = 0;
+        upload_target(d, &info->depth, &z);
+    }
     if (have_z) depth_info = render_target(&z, VK_IMAGE_ASPECT_DEPTH_BIT);
     if (have_stencil) stencil_info = render_target(&z, VK_IMAGE_ASPECT_STENCIL_BIT);
     const VkRenderingInfoKHR rendering = {
@@ -1259,6 +1367,8 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
         .pDepthAttachment = have_z ? &depth_info : NULL,
         .pStencilAttachment = have_stencil ? &stencil_info : NULL,
     };
+    m4_phase_add(M4_PHASE_PREP, prep_start);
+    const uint64_t record_start = m4_phase_ticks();
     d->CmdBeginRenderingKHR(d->cmd, &rendering);
     if (info->samples_passed) d->CmdBeginQuery(d->cmd, d->occlusion, 0, VK_QUERY_CONTROL_PRECISE_BIT);
     d->CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
@@ -1301,14 +1411,20 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     d->CmdEndRenderingKHR(d->cmd);
     for (uint32_t i = 0; i < color_count; ++i)
         if (writes.colors & (1u << i)) readback_target(d, &colors[i]);
-    if (writes.depth_stencil) readback_target(d, &z);
+    if (d16.mode) d16_record(d, &z, &d16);
+    else if (writes.depth_stencil) readback_target(d, &z);
     const int image_write = writes.colors || writes.depth_stencil;
-    r = finish_recording(d, used, (image_write ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0) | (storage_write ? shaders : 0),
-                         (image_write ? VK_ACCESS_TRANSFER_WRITE_BIT : 0) | (storage_write ? VK_ACCESS_SHADER_WRITE_BIT : 0), step);
+    const int compute_readback = d16.mode == D16_COMPARE;
+    m4_phase_add(M4_PHASE_RECORD, record_start);
+    r = finish_recording(d, used, (image_write ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0) | (storage_write ? shaders : 0) |
+                         (compute_readback ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0),
+                         (image_write ? VK_ACCESS_TRANSFER_WRITE_BIT : 0) |
+                         (storage_write || compute_readback ? VK_ACCESS_SHADER_WRITE_BIT : 0),
+                         total, step);
     if (r != VK_SUCCESS) return r;
     r = bindless_faults(d, total, step);
     if (r != VK_SUCCESS) return r;
-    if (info->attachment_writes) {
+    if (out) {
         // Compare the fenced readback against the original inputs before publishing any CPU downloads.
         for (uint32_t i = 0; i < color_count; ++i) {
             const uint32_t bit = 1u << i;
@@ -1316,7 +1432,7 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
                                                                  writes.colors & (bit - 1u)))
                 writes.colors &= ~bit;
         }
-        if (writes.depth_stencil)
+        if (writes.depth_stencil && !compute_readback)
             writes.depth_stencil = changed_target_aspects(d, info, &info->depth, &z, writes.colors);
     }
     r = gmem_download(d, &info->gmem, gmem_entries, step);
@@ -1330,12 +1446,26 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     }
     for (uint32_t i = 0; i < color_count; ++i)
         if (writes.colors & (1u << i)) download_target(d, &info->colors[i], &colors[i], VK_IMAGE_ASPECT_COLOR_BIT);
-    if (writes.depth_stencil) download_target(d, &info->depth, &z, writes.depth_stencil);
+    size_t d16_copied = 0;
+    if (compute_readback) {
+        d16_copied = d16_download(d, &z, &info->depth, &d16);
+        if (!d16_copied) writes.depth_stencil = 0;
+    } else if (writes.depth_stencil) {
+        download_target(d, &info->depth, &z, writes.depth_stencil);
+    }
     if (storage_write) download_buffers(d, total);
-    for (uint32_t i = 0; i < color_count; ++i)
-        if (info->colors[i].format != VK_FORMAT_UNDEFINED) complete_target(&info->colors[i], &colors[i]);
+    for (uint32_t i = 0; i < color_count; ++i) {
+        if (info->colors[i].format == VK_FORMAT_UNDEFINED) continue;
+        complete_target(&info->colors[i], &colors[i]);
+        if (out && (writes.colors & (1u << i))) publish_target_rows(&colors[i], &out->color_rows[i]);
+    }
     if (depth) complete_target(&info->depth, &z);
-    if (info->attachment_writes) *info->attachment_writes = writes;
+    if (d16.mode) d16_complete(d, &z, &d16, d16_copied);
+    if (out) {
+        if (writes.depth_stencil) publish_target_rows(&z, &out->depth_rows);
+        out->colors = writes.colors;
+        out->depth_stencil = writes.depth_stencil;
+    }
     complete_samples(d);
     return VK_SUCCESS;
 }

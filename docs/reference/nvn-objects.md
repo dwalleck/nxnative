@@ -499,6 +499,13 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** the native graphics fixture tests memory sizing, exhaustion and reuse of slots, rejection of a present without an acquire, and event-word updates. Its synthetic presents do not count as game frames.
 - **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental), which acquired a texture during startup; no game present has run.
 
+### Draw after Windows display teardown
+
+- **Symptom:** `indexed draw: no Vulkan draw device` after earlier indexed and mesh draws succeeded.
+- **Cause:** the logical NVN window can still be registered after its Win32 display thread has destroyed the replay device. The draw checks for that device before it looks up shaders.
+- **Fix (diagnostic):** look before the draw error for `[m4 display] teardown:`. It records the exit path, first close message (`WM_CLOSE`, `WM_QUIT`, or `none`), numeric `VkResult`, wait return and Win32 wait error (meaningful on `WAIT_FAILED`). A `host close request` is normal finalization. Focus loss alone is not a close. This distinguishes teardown paths; it does not change recovery.
+- **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental). The original runs did not record the exit reason.
+
 ### Single-segment command recording on Windows ARM64
 
 - **Symptom:** `[RED] headless NVN call: nvnCommandBufferBeginRecording is not implemented`, followed by `nvnCommandBufferDrawElements` once begin is available.
@@ -638,6 +645,13 @@ Games read this count as a position in their own command memory and size their h
 - **Cause:** the copy needs more than two addresses: it uses the selected texture subresource, flags and command-buffer strides as they were when it was recorded.
 - **Fix:** validate the destination texture, view and region; append the source address token, both strides, flags and snapshots of the texture, optional view and region in one ordered record. Recording does not read the source or modify the destination. The source bytes and destination pool remain dependencies of [headless replay](#synchronous-upload-submission-in-the-windows-headless-host).
 - **Check:** the native copy fixture resets the strides and view, clears the region, and finalizes the texture object after recording. An unreadable source is rejected only at submission. It verifies the retained values and unchanged destination bytes, and rejects a region outside the texture.
+- **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental).
+
+### Texture-to-buffer readback on Windows ARM64
+
+- **Symptom:** `[RED] headless NVN call: nvnCommandBufferCopyTextureToBuffer is not implemented` after rendering a scene.
+- **Cause:** Windows could upload a pitched buffer into an NVN texture, but had no command to read that texture back into a guest buffer.
+- **Fix:** snapshot the texture, view, region, row and image strides at record time. At execution, earlier synchronous draws and clears have written back to guest storage. Read the selected blocks in linear row order into the writable destination, preserving row and layer padding. The transfer shares the upload path's geometry and bounds checks; it does not need a second Vulkan submission.
 - **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental).
 
 ### `GetCommandMemorySize` read while another thread records

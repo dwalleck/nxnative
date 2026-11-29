@@ -64,7 +64,8 @@ struct frame_capture {
 
 struct dm_m4_window {
     HWND hwnd;
-    int closed, keyboard_enabled;
+    int keyboard_enabled;
+    const char *close_reason;
     HMODULE loader;
     struct dm_m4_device native;
 #define FIELD(name) PFN_##name name;
@@ -193,7 +194,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         ReleaseSRWLockExclusive(&focus_lock);
     } else if (message == WM_CLOSE) {
         struct dm_m4_window *w = (struct dm_m4_window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-        w->closed = 1;
+        if (!w->close_reason) w->close_reason = "WM_CLOSE";
         if (w->keyboard_enabled) window_keyboard_focus(hwnd, 0);
         // Keep the HWND alive until its Vulkan surface and swapchain are gone.
         ShowWindow(hwnd, SW_HIDE);
@@ -351,7 +352,11 @@ static VkResult create_device(struct dm_m4_window *w, const struct dm_m4_device_
         if (!families[family].queueCount || !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
         VkBool32 supported;
         status = w->vkGetPhysicalDeviceSurfaceSupportKHR(gpu, family, w->surface, &supported);
-        if (status != VK_SUCCESS || supported) break;
+        if (status != VK_SUCCESS) break;
+        if (supported) {
+            w->native.timestamp_valid_bits = families[family].timestampValidBits;
+            break;
+        }
     }
     free(families);
     if (status != VK_SUCCESS) return vk_error(status, "vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -807,14 +812,18 @@ int dm_m4_window_poll(struct dm_m4_window *w) {
     // helper HWNDs or the thread itself pending can starve the frame event.
     while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
         if (message.message == WM_QUIT) {
-            w->closed = 1;
+            if (!w->close_reason) w->close_reason = "WM_QUIT";
             PostQuitMessage((int)message.wParam);
             break;
         }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
-    return !w->closed;
+    return !w->close_reason;
+}
+
+const char *dm_m4_window_close_reason(const struct dm_m4_window *w) {
+    return w->close_reason;
 }
 
 VkResult dm_m4_window_present_observe(struct dm_m4_window *w, uint32_t width, uint32_t height,

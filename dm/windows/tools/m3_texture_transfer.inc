@@ -103,21 +103,21 @@ static void texture_transfer_linear(const struct texture_transfer *s, void *byte
     }
 }
 
-static void texture_write_region(const struct headless_texture *t, const struct texture_view *v,
-        struct texture_region r, const uint8_t *src, size_t row_stride, size_t image_stride, const char *operation) {
-    const struct texture_transfer d = texture_transfer_open(t, v, r, 1, operation);
-    const size_t row_pitch = row_stride ? row_stride : d.row;
-    if (row_pitch < d.row || d.rows > SIZE_MAX / row_pitch)
-        dm_fail("%s: invalid source row stride", operation);
-    const size_t image_bytes = (d.rows - 1) * row_pitch + d.row;
-    const size_t image_pitch = image_stride ? image_stride : d.rows * row_pitch;
-    if (d.images > 1 && (image_pitch < image_bytes || d.images - 1 > (SIZE_MAX - image_bytes) / image_pitch))
-        dm_fail("%s: invalid source image stride", operation);
-    const size_t source_size = (d.images - 1) * image_pitch + image_bytes;
-    if (!dm_guest_range(src, source_size, 0)) dm_fail("%s: invalid source span", operation);
-    if (texture_spans_overlap(src, source_size, d.storage, d.size))
-        dm_fail("%s: overlapping source and texture storage", operation);
-    texture_transfer_linear(&d, (void *)src, row_pitch, image_pitch, 1, operation);
+static void texture_transfer_buffer(const struct texture_transfer *t, void *buffer, size_t row_stride,
+        size_t image_stride, int upload, const char *operation) {
+    const char *operand = upload ? "source" : "destination";
+    const size_t row_pitch = row_stride ? row_stride : t->row;
+    if (row_pitch < t->row || t->rows > SIZE_MAX / row_pitch)
+        dm_fail("%s: invalid %s row stride", operation, operand);
+    const size_t image_bytes = (t->rows - 1) * row_pitch + t->row;
+    const size_t image_pitch = image_stride ? image_stride : t->rows * row_pitch;
+    if (t->images > 1 && (image_pitch < image_bytes || t->images - 1 > (SIZE_MAX - image_bytes) / image_pitch))
+        dm_fail("%s: invalid %s image stride", operation, operand);
+    const size_t size = (t->images - 1) * image_pitch + image_bytes;
+    if (!dm_guest_range(buffer, size, !upload)) dm_fail("%s: invalid %s span", operation, operand);
+    if (texture_spans_overlap(buffer, size, t->storage, t->size))
+        dm_fail("%s: overlapping %s and texture storage", operation, operand);
+    texture_transfer_linear(t, buffer, row_pitch, image_pitch, upload, operation);
 }
 
 static uint32_t texture_nearest(uint32_t out, uint32_t source, uint32_t dest, int mirror) {

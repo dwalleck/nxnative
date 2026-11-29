@@ -10,6 +10,7 @@
 #include <wchar.h>
 
 #include "m4_draw_smoke.inc"
+#include "m4_d16_diff_smoke.inc"
 #include "m4_compute_smoke.inc"
 #include "m4_bc4_smoke.inc"
 #include "m4_gmem_smoke.inc"
@@ -18,6 +19,8 @@
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 2 && !wcscmp(argv[1], L"--d16-diff"))
+        return run_d16_diff_smoke();
     if (argc == 2 && !wcscmp(argv[1], L"--shading-rate"))
         return run_rate_smoke();
     if (argc == 3 && !wcscmp(argv[1], L"--gmem"))
@@ -26,7 +29,8 @@ int wmain(int argc, wchar_t **argv)
         return run_mesh_smoke(argv[2]);
     const int bc4 = argc == 3 && !wcscmp(argv[1], L"--bc4");
     if (argc != 2 && !bc4) {
-        fputs("usage: m4_shader_smoke <Windows shader library> | --mesh/--gmem/--bc4 <smoke shader library> | --shading-rate\n", stderr);
+        fputs("usage: m4_shader_smoke <Windows shader library> | --mesh/--gmem/--bc4 <smoke shader library> | "
+              "--shading-rate | --d16-diff\n", stderr);
         return 2;
     }
     static const uint8_t vs_key[8] = {0x01, 0x15, 0xb5, 0x70, 0x97, 0xac, 0x7e, 0xcd};

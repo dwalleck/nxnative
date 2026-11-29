@@ -1774,7 +1774,8 @@ void nvn_texture_write_texels(const struct headless_texture *t, const struct tex
                               const NVNcopyRegion *region, const uint8_t *src) {
     const char *operation = "nvnTextureWriteTexels";
     struct texture_region r = texture_region_check(t, v, region, operation);
-    texture_write_region(t, v, r, src, 0, 0, operation);
+    const struct texture_transfer transfer = texture_transfer_open(t, v, r, 1, operation);
+    texture_transfer_buffer(&transfer, (void *)src, 0, 0, 1, operation);
 }
 static void texture_register_descriptor(const struct descriptor_pool *d, int id, const struct headless_texture *texture,
                                         const struct texture_view *view, const char *name) {
@@ -2406,6 +2407,7 @@ enum { COMMAND_DRAW_MESH_TASKS = 0x64 };
 enum { COMMAND_DRAW_MESH_INDIRECT = COMMAND_DRAW_MESH_TASKS | (1 << 8) };
 enum { COMMAND_RENDER_ENABLE = 0x65 };
 enum { COMMAND_CLEAR_BUFFER = 0x68 };
+enum { COMMAND_COPY_TEXTURE_TO_BUFFER = 0x69 };
 struct command_clear_buffer { struct command_header h; NVNbufferAddress dst; size_t bytes; uint32_t value, pad; };
 enum { RENDER_IF_EQUAL, RENDER_IF_NOT_EQUAL, RENDER_ALWAYS, RENDER_NEVER };
 struct command_render_enable { struct command_header h; NVNbufferAddress address; };
@@ -2421,12 +2423,12 @@ struct command_clear_texture {
 static_assert(sizeof(struct command_clear_texture) % 8 == 0, "texture clear record alignment");
 struct command_uniform { struct command_header h; NVNbufferAddress dst; uint64_t bytes; };
 struct command_clear { struct command_header h; struct dm_m4_clear clear; uint32_t pad; };
-struct command_copy_buffer_to_texture {
+struct command_buffer_texture_copy {
     struct command_header header;
-    NVNbufferAddress source;
+    NVNbufferAddress buffer;
     uint32_t flags, row_stride, image_stride;
     NVNcopyRegion region;
-    struct texture_binding destination;
+    struct texture_binding binding;
 };
 struct command_copy_texture_to_texture {
     struct command_header header;
@@ -2436,7 +2438,7 @@ struct command_copy_texture_to_texture {
 };
 static_assert(sizeof(struct command_copy_texture_to_texture) % 8 == 0, "texture copy record alignment");
 static_assert(sizeof(struct command_list) % 8 == 0 && sizeof(struct draw_elements) % 8 == 0 &&
-              sizeof(struct command_barrier) % 8 == 0 && sizeof(struct command_copy_buffer_to_texture) % 8 == 0,
+              sizeof(struct command_barrier) % 8 == 0 && sizeof(struct command_buffer_texture_copy) % 8 == 0,
               "command and control record alignment");
 #define HEADLESS_COMMAND_LIST UINT32_C(0x54534c43)
 #define MULTI_COMMAND_LIST UINT32_C(0x4d534c43)
@@ -2749,20 +2751,31 @@ void nvn_command_report_counter(struct command_buffer *c, NVNcounterType type, N
     };
     command_append(c, &record, sizeof(record));
 }
-void nvn_command_copy_buffer_to_texture(struct command_buffer *c, NVNbufferAddress source,
-                                        const struct headless_texture *texture, const struct texture_view *view,
-                                        const NVNcopyRegion *region, int flags) {
+static void record_buffer_texture_copy(struct command_buffer *c, uint32_t op, NVNbufferAddress buffer,
+        const struct headless_texture *texture, const struct texture_view *view,
+        const NVNcopyRegion *region, int flags, const char *operation) {
     command_check(c, 0);
-    (void)texture_region_check(texture, view, region, "nvnCommandBufferCopyBufferToTexture");
-    // The CPU-side descriptions may be reused after recording. The source
-    // address and destination pool remain replay-time dependencies.
-    struct command_copy_buffer_to_texture record = {
-        .header = {COMMAND_COPY_BUFFER_TO_TEXTURE, sizeof(record)},
-        .source = source, .flags = (uint32_t)flags, .row_stride = c->copy_row, .image_stride = c->copy_image,
-        .region = *region, .destination.texture = *texture,
+    (void)texture_region_check(texture, view, region, operation);
+    // Snapshot descriptors and pitches, not bytes: preceding commands or the
+    // guest may modify either backing store before this command executes.
+    struct command_buffer_texture_copy record = {
+        .header = {op, sizeof(record)}, .buffer = buffer, .flags = (uint32_t)flags,
+        .row_stride = c->copy_row, .image_stride = c->copy_image,
+        .region = *region, .binding.texture = *texture,
     };
-    if (view) record.destination.view = *view;
+    if (view) record.binding.view = *view;
     command_append(c, &record, sizeof(record));
+}
+void nvn_command_copy_buffer_to_texture(struct command_buffer *c, NVNbufferAddress source,
+        const struct headless_texture *texture, const struct texture_view *view,
+        const NVNcopyRegion *region, int flags) {
+    record_buffer_texture_copy(c, COMMAND_COPY_BUFFER_TO_TEXTURE, source, texture, view, region, flags,
+                               "nvnCommandBufferCopyBufferToTexture");
+}
+void nvn_command_copy_texture_to_buffer(struct command_buffer *c, const struct headless_texture *texture,
+        const struct texture_view *view, const NVNcopyRegion *region, NVNbufferAddress destination, int flags) {
+    record_buffer_texture_copy(c, COMMAND_COPY_TEXTURE_TO_BUFFER, destination, texture, view, region, flags,
+                               "nvnCommandBufferCopyTextureToBuffer");
 }
 void nvn_command_copy_texture_to_texture(struct command_buffer *c,
         const struct headless_texture *source, const struct texture_view *source_view, const NVNcopyRegion *source_region,
@@ -2920,20 +2933,6 @@ NVNcommandHandle nvn_command_end(struct command_buffer *c) {
     memcpy(entry, &list, sizeof(list));
     c->recording = 0;
     return (uintptr_t)entry;
-}
-static void submit_buffer_to_texture(const struct headless_queue *q, struct command_copy_buffer_to_texture *copy) {
-    const char *operation = "nvnQueueSubmitCommands: buffer-to-texture copy";
-    if (copy->flags & ~(uint32_t)NVN_COPY_FLAGS_ENGINE_2D_BIT)
-        dm_fail("%s: unsupported flags %#x", operation, copy->flags);
-    struct headless_texture *t = &copy->destination.texture;
-    if (t->magic != HEADLESS_TEXTURE || !texture_layout(&t->desc, &t->layout))
-        dm_fail("%s: invalid texture description", operation);
-    pool_check(t->pool, 0);
-    if (t->pool->device != q->device) dm_fail("%s: texture belongs to another device", operation);
-    const struct texture_view *view = &copy->destination.view;
-    struct texture_region r = texture_region_geometry(t, view, copy->region, operation);
-    texture_write_region(t, view, r, (const void *)(uintptr_t)copy->source, copy->row_stride,
-                         copy->image_stride, operation);
 }
 static struct texture_transfer submit_texture_operand(const struct headless_queue *q, struct texture_binding *binding,
         NVNcopyRegion region, int write, const char *operation) {
@@ -3113,12 +3112,28 @@ static size_t submit_piece(const struct headless_queue *q, struct pending_queue 
             // has no device caches to invalidate.
             break;
         }
-        case COMMAND_COPY_BUFFER_TO_TEXTURE: {
-            struct command_copy_buffer_to_texture copy;
+        case COMMAND_COPY_BUFFER_TO_TEXTURE:
+        case COMMAND_COPY_TEXTURE_TO_BUFFER: {
+            const int upload = h.op == COMMAND_COPY_BUFFER_TO_TEXTURE;
+            const char *operation = upload ? "nvnQueueSubmitCommands: buffer-to-texture copy" :
+                                             "nvnQueueSubmitCommands: texture-to-buffer copy";
+            struct command_buffer_texture_copy copy;
             if (h.size != sizeof(copy)) dm_fail("nvnQueueSubmitCommands: invalid copy record size");
             memcpy(&copy, bytes + at, sizeof(copy));
-            submit_buffer_to_texture(q, &copy);
-            ++*copies;
+            if (copy.flags & ~(uint32_t)NVN_COPY_FLAGS_ENGINE_2D_BIT)
+                dm_fail("%s: unsupported flags %#x", operation, copy.flags);
+            const struct texture_transfer t = submit_texture_operand(q, &copy.binding, copy.region, upload, operation);
+            texture_transfer_buffer(&t, (void *)(uintptr_t)copy.buffer, copy.row_stride, copy.image_stride, upload, operation);
+            if (upload) ++*copies;
+            else {
+                static int reported_readback; // command replay is serialized
+                if (!reported_readback) {
+                    reported_readback = 1;
+                    printf("[nvn] first texture-to-buffer copy completed (%u rows of %u bytes, %u images)\n",
+                           t.rows, t.row, t.images);
+                    fflush(stdout);
+                }
+            }
             break;
         }
         case COMMAND_COPY_TEXTURE_TO_TEXTURE: {

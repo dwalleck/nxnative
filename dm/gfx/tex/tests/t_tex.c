@@ -72,6 +72,16 @@ static void differential(const nvn_texdesc *d, unsigned level, unsigned layer) {
           "D short source pitch accepted");
     CHECK(nvn_deswizzle(d, level, layer, storage, out, rb - 1) == -1,
           "D short destination pitch accepted");
+    // A partial GPU update in the middle slice must preserve every other slice,
+    // padding byte and mip. Change both edges, even for a level smaller than a GOB.
+    const uint32_t z = slices / 2;
+    uint8_t *plane = linear + (size_t)z * rows * pitch;
+    plane[0] ^= 1;
+    plane[(rows - 1) * pitch + rb - 1] ^= 2;
+    expected[base + nvn_bl_offset(0, 0, z, lb, rows, th, td, nvn_gob_order(d))] ^= 1;
+    expected[base + nvn_bl_offset(rb - 1, rows - 1, z, lb, rows, th, td, nvn_gob_order(d))] ^= 2;
+    CHECK(!nvn_swizzle_changed(d, level, layer, z, 1, plane, pitch, storage) && !memcmp(storage, expected, nst),
+          "D changed write differs target %d format %#x mip %u layer %u slice %u", d->target, d->format, level, layer, z);
     free(storage); free(expected); free(linear); free(out);
 }
 

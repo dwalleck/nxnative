@@ -1,0 +1,52 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+// Regenerate m4_draw_d16_spv.inc from this directory:
+// glslangValidator -V --target-env vulkan1.1 -Os --vn m4_draw_d16_spv -o m4_draw_d16_spv.inc m4_draw_d16.comp
+// One 4 KiB chunk per group; 64 adjacent lanes load each stripe of uvec4s.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Returned { uvec4 data[]; } returned;
+layout(set = 0, binding = 1, std430) readonly buffer Reference { uvec4 data[]; } reference;
+layout(set = 0, binding = 2, std430) writeonly buffer Payload { uvec4 data[]; } payload;
+layout(set = 0, binding = 3, std430) writeonly buffer Flags { uint data[]; } flags;
+layout(push_constant) uniform Plane { uint vectors; } plane;
+
+shared uint changed;
+
+void main()
+{
+    uint chunk = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint base = 256u * chunk;
+    if (base >= plane.vectors) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint i = base + lane;
+    bool full = plane.vectors - base >= 256u;
+    uvec4 a, b, c, d, diff;
+    if (full) {
+        a = returned.data[i];
+        b = returned.data[i + 64u];
+        c = returned.data[i + 128u];
+        d = returned.data[i + 192u];
+        diff = (a ^ reference.data[i]) | (b ^ reference.data[i + 64u]) |
+               (c ^ reference.data[i + 128u]) | (d ^ reference.data[i + 192u]);
+    } else {
+        diff = uvec4(0u);
+        if (i < plane.vectors) { a = returned.data[i]; diff |= a ^ reference.data[i]; }
+        if (i + 64u < plane.vectors) { b = returned.data[i + 64u]; diff |= b ^ reference.data[i + 64u]; }
+        if (i + 128u < plane.vectors) { c = returned.data[i + 128u]; diff |= c ^ reference.data[i + 128u]; }
+        if (i + 192u < plane.vectors) { d = returned.data[i + 192u]; diff |= d ^ reference.data[i + 192u]; }
+    }
+    if (lane == 0u) changed = 0u;
+    barrier();
+    bool subgroup_changed = subgroupAny(any(notEqual(diff, uvec4(0u))));
+    if (subgroupElect() && subgroup_changed) atomicOr(changed, 1u);
+    barrier();
+    // All live chunks produce a flag, and only dirty chunks produce a payload.
+    if (lane == 0u) flags.data[chunk] = changed;
+    if (changed == 0u) return;
+    if (full || i < plane.vectors) payload.data[i] = a;
+    if (full || i + 64u < plane.vectors) payload.data[i + 64u] = b;
+    if (full || i + 128u < plane.vectors) payload.data[i + 128u] = c;
+    if (full || i + 192u < plane.vectors) payload.data[i + 192u] = d;
+}

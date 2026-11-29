@@ -1,3 +1,5 @@
+#include "m4_texture_gpu_exposure.inc"
+
 // Keep most device allocations available to the rest of replay. A window may
 // fill small committed gaps so several live runs can share an import slot.
 enum { GMEM_IMPORT_MIN = 4 << 20, GMEM_IMPORT_MAX = 256, GMEM_IMPORT_MAX_GAP = 64 << 10 };
@@ -68,6 +70,12 @@ void dm_m4_draw_forget_imports(struct dm_m4_draw *d, const void *host, size_t si
     const uintptr_t begin = (uintptr_t)host;
     const uintptr_t end = size > UINTPTR_MAX - begin ? UINTPTR_MAX : begin + size;
     gmem_drop_imports(d, gmem_first_overlap(d, begin), end);
+    if (begin < d->gmem_challenger_end && d->gmem_challenger_begin < end)
+        d->gmem_challenger_seen = 0;
+    for (unsigned i = 0; i < GMEM_IMPORT_REJECTIONS; ++i) {
+        struct gmem_rejection *rejection = &d->gmem_rejections[i];
+        if (begin < rejection->end && rejection->begin < end) rejection->retry_after = 0;
+    }
 }
 
 static VkResult gmem_import_result(struct dm_m4_draw *d, VkResult r, const char *where, const char **step)
@@ -117,17 +125,17 @@ static uintptr_t gmem_private_extent(struct dm_m4_draw *d, uintptr_t begin)
     return d->gmem_private_end = base + mi.RegionSize;
 }
 
-static VkResult gmem_import(struct dm_m4_draw *d, const struct gmem_candidate *candidate,
-                            const struct gmem_import **out, const char **step)
+// Only the pre-assignment promotion path may pass a victim index. A normal
+// fill passes GMEM_IMPORT_MAX and cannot displace any assigned import.
+static VkResult gmem_import(struct dm_m4_draw *d, uintptr_t begin, uintptr_t end, int widened,
+                            uint32_t victim, const struct gmem_import **out, const char **step)
 {
     *out = NULL;
-    const uintptr_t begin = candidate->begin, end = candidate->end;
     const size_t size = end - begin;
     void *const host = (void *)begin;
-    const uint32_t first = gmem_first_overlap(d, begin);
-    // All conflicting old handles were retired before selecting this draw's
-    // backing. Never replace a handle now: a previously selected run may
-    // already refer to it, or this exact candidate may be part of a window.
+    uint32_t first = gmem_first_overlap(d, begin);
+    // Refuse all overlaps, including a promotion's victim. An exact
+    // candidate may also overlap a window selected earlier in this draw.
     if (first < d->gmem_import_count && d->gmem_imports[first].begin < end)
         return VK_SUCCESS;
 
@@ -147,14 +155,12 @@ static VkResult gmem_import(struct dm_m4_draw *d, const struct gmem_candidate *c
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
         .size = size, .usage = DM_M4_HOST_IMPORT_USAGE,
     };
-    VkBuffer handle;
-    r = d->CreateBuffer(vk, &ci, NULL, &handle);
+    struct gmem_import entry = {.begin = begin, .end = end, .widened = widened};
+    r = d->CreateBuffer(vk, &ci, NULL, &entry.buffer);
     if (r != VK_SUCCESS) return gmem_import_result(d, r, "create imported global memory buffer", step);
-    struct gmem_import entry = {.begin = begin, .end = end, .buffer = handle,
-        .widened = size != candidate->live_bytes};
 
     const VkBufferMemoryRequirementsInfo2 info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = handle,
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = entry.buffer,
     };
     VkMemoryDedicatedRequirements dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
     VkMemoryRequirements2 requirements = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated};
@@ -186,6 +192,12 @@ static VkResult gmem_import(struct dm_m4_draw *d, const struct gmem_candidate *c
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
         .allocationSize = size, .memoryTypeIndex = index,
     };
+    // Host-pointer, buffer and memory-type preflight can reject without
+    // touching the incumbent. Retire it only when we need its allocation slot.
+    if (victim < d->gmem_import_count) {
+        gmem_drop_imports(d, victim, d->gmem_imports[victim].end);
+        if (victim < first) --first;
+    }
     VkDeviceMemory memory;
     r = d->AllocateMemory(vk, &alloc, NULL, &memory);
     if (r != VK_SUCCESS) {
@@ -193,13 +205,13 @@ static VkResult gmem_import(struct dm_m4_draw *d, const struct gmem_candidate *c
         goto discard;
     }
     entry.memory = memory;
-    r = d->BindBufferMemory(vk, handle, memory, 0);
+    r = d->BindBufferMemory(vk, entry.buffer, memory, 0);
     if (r != VK_SUCCESS) {
         r = gmem_import_result(d, r, "bind imported global memory buffer", step);
         goto discard;
     }
     const VkBufferDeviceAddressInfo address_info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = handle,
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = entry.buffer,
     };
     // The guest uses its original coherent CPU pointer; only the checked
     // address map and descriptors see the separate Vulkan device address.

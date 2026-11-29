@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,9 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'dm/windows/tools'))
 from diagnostic_series import load_series, start_series, write_run_manifest
 from stall_trace import StallTrace
+from checkpoint_title import TitleMenu
+from checkpoint_performance import DEFAULT_FRAMES, DEFAULT_NO_PROGRESS_SECONDS, MAX_FRAMES, PerformanceWindow
+from checkpoint_session import SessionEvidence
 
 PROFILE = REPO / 'dm/games/0400486024DEC000/game.tsv'
 SAVE_DB = 'nxnative-save-53574e415449564578626c0000000001.sqlite3'
@@ -311,7 +315,7 @@ class Observation:
     def __init__(self, root: Path, capture: bool):
         self.root = root
         self.checkpoint = {'expected_path': SLOT, 'preflight_bytes': None, 'slot_open': None,
-                           'first_mesh': None, 'verified': False}
+                           'first_mesh': None, 'first_mesh_unix_time': None, 'verified': False}
         self.overlay = {'requested': capture, 'armed': False, 'complete': False, 'result': None}
         self.data = {'pid': None, 'process_created': None, 'phase': 'preparing', 'foreground': False,
                      'last_present': None, 'last_acknowledged_hid': None, 'last_frame': None,
@@ -319,11 +323,52 @@ class Observation:
                      'first_red': None, 'exit_code': None, 'error': None, 'reason': None}
         self.pending_confirmation: int | None = None
         self.overlay_complete: tuple[int, int, int] | None = None
+        self.menu = None
+        self.preflight = False
+        self.next_title_sample = 0.
+        self.data['title'] = None
+        self.last_guest_present = 0
+        self.movement = None
+        self.performance: PerformanceWindow | None = None
+        self.data['milestone'] = 'startup'
+
+    def capture_title(self, history, now):
+        title = self.data['title']
+        if title['image'] or now < self.next_title_sample:
+            return
+        self.next_title_sample = now + 1
+        frame = self.capture_frame(history)
+        if not frame or frame['black']:
+            return
+        last = self.root / frame['image']
+        score = self.menu.inspect(last)
+        title.update(candidate_present=frame['frame'], **score)
+        if score['matched']:
+            path = self.root / f"title-p{frame['frame']}.ppm"
+            shutil.copyfile(last, path)
+            title['image'] = path.name
+            self.data['milestone'] = 'title_menu'
+            if not self.preflight:
+                self.pending_confirmation = self.last_guest_present
 
     def publish(self):
+        if self.movement:
+            self.data['movement'] = self.movement.state
+        if self.performance:
+            self.data['performance'] = self.performance.state
         temp = self.root / 'status.json.tmp'
         temp.write_text(json.dumps(self.data, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-        temp.replace(self.root / 'status.json')
+        try:
+            temp.replace(self.root / 'status.json')
+        except PermissionError as error:
+            # A Windows reader can hold the last atomic snapshot open without
+            # delete sharing. Drop this heartbeat, not the player; the next
+            # heartbeat publishes current state. Required final writes still fail loudly.
+            if self.data['phase'] != 'running' or getattr(error, 'winerror', None) not in (5, 32):
+                raise
+            if not self.data.get('deferred_status_updates'):
+                print('Live status replacement blocked; keeping previous snapshot.', file=sys.stderr, flush=True)
+            self.data['deferred_status_updates'] = self.data.get('deferred_status_updates', 0) + 1
 
     def present(self, frame: int, stamp: float, source: str, **details):
         last = self.data['last_present']
@@ -336,17 +381,29 @@ class Observation:
             self.data['first_red'] = line
         if self.checkpoint['slot_open'] is None and SLOT_OPEN.fullmatch(line):
             self.checkpoint['slot_open'] = line
+            self.data['milestone'] = 'slot_open'
         if self.checkpoint['slot_open'] and self.checkpoint['first_mesh'] is None and MESH.fullmatch(line):
             self.checkpoint['first_mesh'] = line
+            self.checkpoint['first_mesh_unix_time'] = time.time()
             self.checkpoint['verified'] = True
+            self.data['milestone'] = 'save_loaded_first_mesh'
+            if self.movement:
+                self.movement.start(self.checkpoint['first_mesh_unix_time'])
         if HID.fullmatch(line):
             self.data['last_acknowledged_hid'] = {'line': line, 'observed_unix_time': time.time()}
+            if self.movement:
+                self.movement.log_line(line, self.data['last_acknowledged_hid']['observed_unix_time'])
         if match := VULKAN_PRESENT.fullmatch(line):
             n = int(match[1])
             last = self.data['last_present']
             if last is None or last.get('guest_frame') != n:
                 self.present(n, time.time(), 'sampled_host_log')
-            if n in CONFIRM_AT and n not in self.data['confirmations']:
+            self.last_guest_present = n
+            sent = self.data['confirmations']
+            due = (n in CONFIRM_AT if self.menu is None else
+                   self.data['title']['image'] and not self.preflight and len(sent) < len(CONFIRM_AT)
+                   and (not sent or n >= sent[-1] + 60))
+            if due and n not in sent:
                 self.pending_confirmation = n
         elif match := OVERLAY_PRESENT.fullmatch(line):
             self.present(int(match[2]), time.time(), 'overlay_host_log', window=int(match[1]),
@@ -377,6 +434,15 @@ class Observation:
         if self.overlay['requested'] and not self.overlay['armed'] and self.checkpoint['verified']:
             (self.root / 'overlay.arm').touch(exist_ok=False)
             self.overlay['armed'] = True
+        if self.movement and self.checkpoint['verified']:
+            self.movement.consume_arm_request()
+            self.movement.drive(time.time())
+
+    def update_performance(self, now: float, frame: dict | None, session: dict) -> None:
+        assert self.performance is not None
+        self.performance.update(now, title_matched=bool(self.data['title'] and self.data['title']['image']),
+                                slot_open=self.checkpoint['slot_open'] is not None,
+                                mesh_unix_time=self.checkpoint['first_mesh_unix_time'], frame=frame, session=session)
 
     def capture_frame(self, history):
         # The host treats absence of m4-latest.ppm as a request for its next
@@ -396,6 +462,9 @@ class Observation:
         self.data['last_frame'] = {'frame': frame, 'unix_time': stamp, 'black': black, 'image': last.name}
         self.present(frame, stamp, 'captured_ppm', black=black)
         history.write(f'{frame}\t{stamp:.6f}\t{int(black)}\n')
+        if self.movement and self.checkpoint['verified']:
+            self.movement.capture(last, frame, stamp, black)
+        return self.data['last_frame']
 
     def read_overlay(self, win: Windows, known_selector: bool, *, final: bool = False):
         if not self.overlay['armed']:
@@ -448,6 +517,20 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
             if not path.is_dir():
                 raise ValueError(f'expected a directory: {path}')
         series = load_series(REPO, args.series_dir)
+        session = SessionEvidence()
+        if args.performance_reference:
+            obs.performance = PerformanceWindow(
+                root, args.performance_reference,
+                frames=DEFAULT_FRAMES if args.performance_frames is None else args.performance_frames,
+                no_progress_seconds=(DEFAULT_NO_PROGRESS_SECONDS if args.performance_no_progress_seconds is None
+                                     else args.performance_no_progress_seconds))
+        elif not args.title_preflight and not args.overlay_capture:
+            from movement_evidence import MovementEvidence
+            obs.movement = MovementEvidence(root, requested=args.movement_capture, hold_seconds=args.movement_hold_seconds)
+        if args.title_reference:
+            obs.menu = TitleMenu(args.title_reference)
+            obs.preflight = args.title_preflight
+            obs.data['title'] = {'reference': str(args.title_reference.resolve()), 'image': None}
         if args.overlay_capture:
             settings = overlay_settings(profile)
             # The shipped Ocarina profile defines the inputs for the pane formula.
@@ -472,6 +555,10 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
                                shader_library=shaders, original_save=source, backup_save=scratch / SAVE_DB,
                                profile=profile, rewrite=rewrite, romfs=romfs,
                                capture_settings={'overlay': args.overlay_capture, 'selectors': settings,
+                                                 'title': obs.data['title'], 'title_preflight': args.title_preflight,
+                                                 'movement_capture': args.movement_capture,
+                                                 'movement_hold_seconds': args.movement_hold_seconds if args.movement_capture else None,
+                                                 'performance': obs.performance.settings if obs.performance else None,
                                                  'stall_seconds': args.stall_seconds, 'timeout_seconds': args.timeout,
                                                  'opmode': env['DM_OPMODE'], 'slot': SLOT, 'env': extra})
             obs.data['manifest'] = 'manifest.json'
@@ -493,12 +580,18 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
                 obs.data.update(pid=player.pid, phase='running')
                 try:
                     obs.data['process_created'] = win.attach(job, player)
+                    if obs.performance:
+                        obs.performance.start(time.monotonic())
                     next_memory = next_publish = 0.0
                     while True:
                         done = player.poll() is not None
                         obs.drain(log, final=done)
-                        if obs.checkpoint['first_mesh']:
-                            obs.capture_frame(history)
+                        if obs.menu and not obs.data['title']['image']:
+                            obs.capture_title(history, time.monotonic())
+                        if obs.preflight and obs.data['title']['image']:
+                            reason = 'title_menu_captured'
+                            break
+                        frame = obs.capture_frame(history) if obs.checkpoint['first_mesh'] else None
                         obs.read_overlay(win, known_selector)
                         if done:
                             reason = 'host_exited'
@@ -512,6 +605,12 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
                                 reason = 'memory_guard'
                                 runner_error = 'less than 5 GiB free physical memory or commit'
                                 break
+                        if obs.performance or now >= next_publish:
+                            obs.data['foreground'] = win.foreground(player.pid)
+                            session_state = session.update(player.pid, obs.data['foreground'], now,
+                                                           force=obs.performance is not None)
+                        if now >= next_publish:
+                            obs.data['session'] = session.snapshot()
                         if obs.overlay['complete'] and trace.process is None:
                             reason = 'overlay_complete'
                             break
@@ -520,9 +619,23 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
                             runner_error = f'checkpoint timed out after {args.timeout:g} seconds'
                             break
                         trace.update(player, obs.data['process_created'], obs.data['last_present'], now)
+                        if 'trigger_unix_time' in trace.state and 'session' not in trace.state:
+                            trace.state['session'] = session_state
+                        if args.movement_capture:
+                            evidence = obs.movement.state
+                            if evidence['status'] == 'ready_for_review':
+                                reason = 'movement_evidence_captured'
+                                break
+                            if evidence['status'] == 'insufficient_evidence':
+                                reason, runner_error = 'movement_inconclusive', evidence['reason']
+                                break
+                        if obs.performance:
+                            obs.update_performance(now, frame, session_state)
+                            if obs.performance.stop_reason and (obs.performance.stop_error or trace.process is None):
+                                reason, runner_error = obs.performance.stop_reason, obs.performance.stop_error
+                                break
                         obs.drive()
                         if now >= next_publish:
-                            obs.data['foreground'] = win.foreground(player.pid)
                             obs.publish()
                             next_publish = now + 1.0
                         time.sleep(0.18)
@@ -538,6 +651,8 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
                     if obs.checkpoint['first_mesh']:
                         obs.capture_frame(history)
                     obs.read_overlay(win, known_selector, final=True)
+                    if obs.performance:
+                        obs.data['session'] = session.snapshot()
     except KeyboardInterrupt:
         reason, runner_error = 'interrupted', 'checkpoint interrupted'
     except TimeoutError as error:
@@ -545,6 +660,10 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         reason = 'monitor_error' if player is not None else 'setup_error'
         runner_error = str(error)
+    if obs.movement:
+        obs.movement.finish()
+    if obs.performance:
+        obs.performance.finish(reason)
     if reason == 'host_exited' and runner_error is None:
         if obs.data['exit_code']:
             runner_error = f'host exited with code {obs.data["exit_code"]}'
@@ -552,6 +671,10 @@ def launch(args, root: Path, win: Windows, obs: Observation) -> int:
             runner_error = f'host exited before verifying {SLOT} and the first mesh'
         elif args.overlay_capture and not obs.overlay['complete']:
             runner_error = 'host exited before recording the overlay and next-present results'
+        elif args.movement_capture:
+            runner_error = 'host exited before the movement evidence sequence completed'
+        elif obs.performance:
+            runner_error = 'host exited before the performance window completed'
     trace_state = obs.data.get('cpu_trace', {})
     if runner_error is None and trace_state.get('status') in ('error', 'partial', 'interrupted'):
         runner_error = f"CPU trace {trace_state['status']}; see {trace_state.get('file', 'status.json')}"
@@ -603,6 +726,16 @@ def main() -> int:
         setup.add_argument('--' + name, required=True, type=Path, help=help_text)
     setup.add_argument('--profile', type=Path, default=PROFILE, help='game.tsv (default: repo Ocarina profile)')
     setup.add_argument('--overlay-capture', action='store_true', help='arm overlay capture after the verified checkpoint')
+    setup.add_argument('--title-reference', type=Path, help='verified English empty-save title PNG; gate input on matching logo and Options')
+    setup.add_argument('--title-preflight', action='store_true', help='stop on the matching title image without sending input')
+    setup.add_argument('--movement-capture', action='store_true', help='collect guest-acknowledged movement evidence after movement.arm')
+    setup.add_argument('--movement-hold-seconds', type=float, default=30, metavar='SECONDS',
+                       help='stick-up duration for movement capture (1-120; default 30)')
+    setup.add_argument('--performance-reference', type=Path, help='verified visible forest PNG; collect without stick input')
+    setup.add_argument('--performance-frames', type=int, metavar='N',
+                       help=f'consecutive forest presents including the anchor (2-{MAX_FRAMES}; default {DEFAULT_FRAMES})')
+    setup.add_argument('--performance-no-progress-seconds', type=float, metavar='SECONDS',
+                       help=f'deadline between performance milestones (default {DEFAULT_NO_PROGRESS_SECONDS})')
     setup.add_argument('--stall-seconds', type=float, default=30, metavar='SECONDS',
                        help='trace once after this gap in accepted presents (default 30; 0 disables)')
     setup.add_argument('--timeout', type=float, default=1800, metavar='SECONDS', help='whole-run deadline (default 1800)')
@@ -622,6 +755,16 @@ def main() -> int:
             return status(root)
         if os.name != 'nt':
             raise ValueError('the checkpoint run command requires Windows')
+        if args.title_preflight and (not args.title_reference or args.overlay_capture):
+            raise ValueError('--title-preflight requires --title-reference and cannot use --overlay-capture')
+        if args.movement_capture and (not args.title_reference or args.overlay_capture or args.title_preflight):
+            raise ValueError('--movement-capture requires --title-reference and a separate run from overlay or preflight')
+        if args.performance_reference and (not args.title_reference or args.overlay_capture
+                                           or args.title_preflight or args.movement_capture):
+            raise ValueError('--performance-reference requires --title-reference and a separate run from overlay, preflight or movement')
+        if not args.performance_reference and (args.performance_frames is not None
+                                               or args.performance_no_progress_seconds is not None):
+            raise ValueError('--performance-frames and --performance-no-progress-seconds require --performance-reference')
         if not math.isfinite(args.timeout) or args.timeout <= 0:
             raise ValueError('--timeout must be positive and finite')
         if not math.isfinite(args.stall_seconds) or args.stall_seconds < 0:

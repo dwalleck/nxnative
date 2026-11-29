@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <process.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "m4_display.h"
 #include "m4_overlay.h"
@@ -29,16 +30,21 @@ static unsigned WINAPI display_loop(void *arg) {
     struct dm_display *d = arg;
     struct dm_m4_window *w = NULL;
     const struct dm_m4_device_requirements *requirements;
+    const char *reason = "replay configuration";
+    DWORD wake = 0, wait_error = 0;
     d->result = dm_replay_config(&d->replay, &requirements);
-    if (d->result != VK_SUCCESS) return (unsigned)d->result;
+    if (d->result != VK_SUCCESS) goto done;
+    reason = "window creation";
     d->result = dm_m4_window_create(&w, L"nxnative", d->width, d->height, requirements);
-    if (d->result == VK_SUCCESS) d->result = dm_replay_start(d->replay, dm_m4_window_get_device(w));
+    if (d->result != VK_SUCCESS) goto done;
+    reason = "replay startup";
+    d->result = dm_replay_start(d->replay, dm_m4_window_get_device(w));
     if (d->result != VK_SUCCESS) goto done;
     SetEvent(d->complete);
     for (;;) {
-        DWORD wake = MsgWaitForMultipleObjectsEx(1, &d->request, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        wake = MsgWaitForMultipleObjectsEx(1, &d->request, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wake == WAIT_OBJECT_0) {
-            if (!d->fill) break;
+            if (!d->fill) { reason = "host close request"; break; }
             AcquireSRWLockExclusive(&d->gpu_lock);
             if (d->overlay_frame) {
                 d->result = dm_m4_window_present_observe(w, d->width, d->height, d->format, d->fill, d->source,
@@ -48,15 +54,25 @@ static unsigned WINAPI display_loop(void *arg) {
                 d->result = dm_m4_window_present_fill(w, d->width, d->height, d->format, d->fill, d->source);
             }
             ReleaseSRWLockExclusive(&d->gpu_lock);
-            if (d->result < 0) break;
+            if (d->result < 0) { reason = "present"; break; }
             SetEvent(d->complete);
-        } else if (wake != WAIT_OBJECT_0 + 1 || !dm_m4_window_poll(w)) {
+        } else if (wake != WAIT_OBJECT_0 + 1) {
+            if (wake == WAIT_FAILED) wait_error = GetLastError();
+            reason = "message wait";
+            d->result = VK_ERROR_SURFACE_LOST_KHR;
+            break;
+        } else if (!dm_m4_window_poll(w)) {
+            reason = "message pump";
             d->result = VK_ERROR_SURFACE_LOST_KHR;
             break;
         }
     }
 done:
     AcquireSRWLockExclusive(&d->gpu_lock);
+    const char *message = w ? dm_m4_window_close_reason(w) : NULL;
+    fprintf(stderr, "[m4 display] teardown: reason=%s message=%s VkResult=%d wake=0x%lx wait_error=%lu\n",
+            reason, message ? message : "none", (int)d->result, wake, wait_error);
+    fflush(stderr);
     dm_replay_destroy(d->replay);
     d->replay = NULL;
     dm_m4_window_destroy(w);

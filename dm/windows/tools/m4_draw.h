@@ -127,6 +127,10 @@ struct dm_m4_draw_sample_upload {
     // Each mip is written once, in order, on a miss. The destination is tight:
     // all block rows and z slices of each layer, with no gaps between layers.
     const char *(*write_mip)(void *context, uint32_t mip, struct dm_m4_draw_mutable_pixels dst);
+    // A direct shadow decoder whose output depends only on the checked span,
+    // layout and image view. Different registrations may then share one active
+    // read-only upload. Never infer this for arbitrary callback contexts.
+    int share_depth_backing;
 };
 
 struct dm_m4_draw_sampled_image {
@@ -176,9 +180,17 @@ struct dm_m4_draw_stage {
     const struct dm_m4_draw_binding *bindings;
 };
 
+// Half-open bounds in linear texel/block rows. end == 0 means full or unknown.
+struct dm_m4_draw_rows {
+    uint32_t first, end;
+};
+
 struct dm_m4_draw_attachment_writes {
     uint32_t colors; // Bit per color slot.
     VkImageAspectFlags depth_stencil;
+    // Bounds describe attachment downloads for the planes selected above.
+    // Combined depth/stencil always uses the full-plane sentinel.
+    struct dm_m4_draw_rows color_rows[DM_M4_NVN_COLOR_TARGETS], depth_rows;
 };
 
 struct dm_m4_draw_info {
@@ -229,6 +241,12 @@ void dm_m4_draw_support_init(struct dm_m4_shader_support *support);
 // is single-threaded: synchronize host access to queue with all other users.
 VkResult dm_m4_draw_create(struct dm_m4_draw **out, const struct dm_m4_device *device,
                           const struct dm_m4_draw_requirements *requirements, const char **step);
+
+// Observe all writes (CPU, GPU and backing changes) to [ptr,ptr+len) since
+// prior. Return a fresh baseline, or zero if unavailable; set *clean only
+// for a proven unchanged span. NULL restores unconditional byte comparison.
+typedef uint64_t (*dm_m4_sample_watch)(const void *ptr, size_t len, uint64_t prior, int *clean);
+void dm_m4_draw_watch_samples(struct dm_m4_draw *draw, dm_m4_sample_watch watch);
 
 // Synchronously uploads geometry and any nonresident input planes, draws, and
 // copies potentially modified planes and writable storage back after the fence.

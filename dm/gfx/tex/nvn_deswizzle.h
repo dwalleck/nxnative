@@ -17,6 +17,11 @@ int nvn_deswizzle_slice(const nvn_texdesc *d, unsigned level, unsigned layer, un
                         const void *src_storage, void *dst_linear, size_t dst_pitch);
 int nvn_swizzle_slice(const nvn_texdesc *d, unsigned level, unsigned layer, unsigned slice,
                       const void *src_linear, size_t src_pitch, void *dst_storage);
+// Encode a nonempty consecutive z-slice span, skipping segments already equal in live dst_storage.
+// src_linear begins at first_slice; successive slices are src_pitch × block row count bytes apart.
+// Returns -1 for invalid geometry or slice range, 0 on success.
+int nvn_swizzle_changed(const nvn_texdesc *d, unsigned level, unsigned layer, unsigned first_slice, unsigned slice_count,
+                        const void *src_linear, size_t src_pitch, void *dst_storage);
 // Every step-th block of every step-th block row of a level and layer, the block in the middle of each step x step cell: nx x ny blocks into dst, rows of nx blocks (a small picture of a
 // level too large to read whole, for nvn_mtl.m's stand-ins). Block sizes of 1, 2, 4, 8 and 16 bytes; -1 for others and for what nvn_deswizzle does not support
 int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, uint32_t step, void *dst_linear, uint32_t nx, uint32_t ny);

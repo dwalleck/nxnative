@@ -149,10 +149,13 @@ static void gmem_use_import(struct gmem_range *r, const struct gmem_import *entr
     r->imported_address = entry->address + r->offset;
 }
 
-static void gmem_reuse_imports(struct dm_m4_draw *d, int extra)
+static uint32_t gmem_reuse_imports(struct dm_m4_draw *d, int extra, int assign, size_t *floor)
 {
-    // Validate each cached window against every live run it intersects
-    // before assigning it. Subsequent windows are disjoint and cannot evict it.
+    // Validate each cached window against every live run it intersects.
+    // Measure an upper bound on its benefit: count even live runs forced to
+    // stage in this submission, since the restriction can change next time.
+    uint32_t victim = GMEM_IMPORT_MAX;
+    if (floor) *floor = SIZE_MAX;
     uint32_t run = 0;
     for (uint32_t i = 0; i < d->gmem_import_count;) {
         const struct gmem_import *entry = &d->gmem_imports[i];
@@ -160,6 +163,7 @@ static void gmem_reuse_imports(struct dm_m4_draw *d, int extra)
                (uintptr_t)d->gmem_ranges[run].span.host + d->gmem_ranges[run].span.size <= entry->begin)
             ++run;
         uint32_t j = run;
+        size_t live = 0;
         for (; j < d->gmem_count; ++j) {
             const struct dm_m4_gmem_span *s = &d->gmem_ranges[j].span;
             const uintptr_t begin = (uintptr_t)s->host, end = begin + s->size;
@@ -168,11 +172,17 @@ static void gmem_reuse_imports(struct dm_m4_draw *d, int extra)
                 ((!entry->widened || !s->stable_private_backing) &&
                  (begin != entry->begin || end != entry->end)))
                 break;
+            if (floor) live += s->size;
         }
         if (j == run || (j < d->gmem_count && (uintptr_t)d->gmem_ranges[j].span.host < entry->end)) {
             gmem_drop_imports(d, i, entry->end);
             continue;
         }
+        if (floor && live < *floor) {
+            *floor = live;
+            victim = i;
+        }
+        if (!assign) run = j;
         for (; run < j; ++run) {
             struct gmem_range *r = &d->gmem_ranges[run];
             if (r->stage_only) continue;
@@ -185,12 +195,71 @@ static void gmem_reuse_imports(struct dm_m4_draw *d, int extra)
         }
         ++i;
     }
+    return victim;
 }
 
 static int gmem_exact_candidate(const struct dm_m4_draw *d, const struct gmem_range *r, uintptr_t align)
 {
     return r->span.size <= d->gmem_import_max_size &&
         (uintptr_t)r->span.host % align == 0 && r->span.size % align == 0;
+}
+
+static uintptr_t gmem_host_import_alignment(const struct dm_m4_draw *d)
+{
+    const uintptr_t align = (uintptr_t)d->device->host_import_alignment;
+    return align < GMEM_ALIGN ? GMEM_ALIGN : align;
+}
+
+static int gmem_promotion_worthwhile(size_t candidate, size_t incumbent)
+{
+    // A tie, or a small improvement, is not worth destroying a reusable
+    // buffer and its descriptor views.
+    return candidate > incumbent && candidate - incumbent > incumbent / 8;
+}
+
+static int gmem_disjoint_import(const struct dm_m4_draw *d, uintptr_t begin, uintptr_t end)
+{
+    const uint32_t i = gmem_first_overlap(d, begin);
+    return i == d->gmem_import_count || d->gmem_imports[i].begin >= end;
+}
+
+static int gmem_recent_rejection(const struct dm_m4_draw *d, uintptr_t begin, uintptr_t end)
+{
+    for (unsigned i = 0; i < GMEM_IMPORT_REJECTIONS; ++i) {
+        const struct gmem_rejection *r = &d->gmem_rejections[i];
+        if (r->retry_after > d->gmem_promotion_epoch && r->begin == begin && r->end == end) return 1;
+    }
+    return 0;
+}
+
+static int gmem_confirm_challenger(const struct dm_m4_draw *d, uintptr_t align)
+{
+    if (d->gmem_challenger_seen < 2) return 0;
+    const uintptr_t begin = d->gmem_challenger_begin, end = d->gmem_challenger_end;
+    const struct gmem_range *r = gmem_host_range(d, (const void *)begin, end - begin);
+    return r && (uintptr_t)r->span.host == begin && r->span.size == end - begin &&
+        !r->stage_only && r->span.stable_private_backing && gmem_exact_candidate(d, r, align) &&
+        gmem_disjoint_import(d, begin, end);
+}
+
+static VkResult gmem_promote_import(struct dm_m4_draw *d, uint32_t victim, uint32_t *rejected, const char **step)
+{
+    const uintptr_t begin = d->gmem_challenger_begin, end = d->gmem_challenger_end;
+    const uintptr_t old_begin = d->gmem_imports[victim].begin, old_end = d->gmem_imports[victim].end;
+    const int widened = d->gmem_imports[victim].widened;
+    const uint32_t count = d->gmem_import_count;
+    const struct gmem_import *entry;
+    const VkResult r = gmem_import(d, begin, end, 0, victim, &entry, step);
+    if (r != VK_SUCCESS || entry) return r;
+
+    ++*rejected;
+    d->gmem_rejections[d->gmem_rejection_cursor++ % GMEM_IMPORT_REJECTIONS] =
+        (struct gmem_rejection){begin, end, d->gmem_promotion_epoch + 32};
+    if (d->gmem_import_count == count) return VK_SUCCESS; // Preflight preserved the incumbent.
+    // The same replay lock still protects the incumbent's exact extent and
+    // any previously proved non-live bytes. Restore it if the device allows
+    // it; a second soft rejection leaves the slot empty and uses staging.
+    return gmem_import(d, old_begin, old_end, widened, GMEM_IMPORT_MAX, &entry, step);
 }
 
 static int gmem_group_member(const struct gmem_range *r, uintptr_t import_begin)
@@ -266,15 +335,30 @@ static VkResult gmem_add_candidate(struct dm_m4_draw *d, struct gmem_candidate c
 }
 
 static VkResult gmem_select_imports(struct dm_m4_draw *d, int extra, uint32_t *planned,
-                                   uint32_t *rejected, const char **step)
+                                   uint32_t *rejected, size_t *floor, const char **step)
 {
     const uint32_t budget = gmem_import_budget(d);
     if (!budget) return VK_SUCCESS;
-    gmem_reuse_imports(d, extra);
-    if (d->gmem_import_count >= budget) return VK_SUCCESS;
+    const uintptr_t align = gmem_host_import_alignment(d);
+    const int pressure = extra && !d->in_flight && d->gmem_import_count == budget;
+    if (pressure) ++d->gmem_promotion_epoch;
+    const int defer = pressure && gmem_confirm_challenger(d, align);
+    const uint32_t victim = gmem_reuse_imports(d, extra, !defer, pressure ? floor : NULL);
+    if (defer) {
+        const size_t bytes = d->gmem_challenger_end - d->gmem_challenger_begin;
+        // No current range has been assigned a handle, and the command
+        // buffer was already reset. Only here may a valid import be replaced.
+        if (d->gmem_import_count == budget && victim < budget && gmem_promotion_worthwhile(bytes, *floor)) {
+            ++*planned;
+            const VkResult r = gmem_promote_import(d, victim, rejected, step);
+            if (r != VK_SUCCESS) return r;
+        }
+        gmem_reuse_imports(d, extra, 1, floor);
+    }
+    if (d->gmem_import_count == budget) return VK_SUCCESS;
+    *floor = SIZE_MAX;
+    if (*planned) return VK_SUCCESS; // Do not retry a rejected replacement as a fill in this submission.
 
-    uintptr_t align = (uintptr_t)d->device->host_import_alignment;
-    if (align < GMEM_ALIGN) align = GMEM_ALIGN;
     d->gmem_private_begin = d->gmem_private_end = 0;
     uint32_t group_end = 0;
     for (uint32_t i = 0; i < d->gmem_count; ++i) {
@@ -307,7 +391,8 @@ static VkResult gmem_select_imports(struct dm_m4_draw *d, int extra, uint32_t *p
         const int widened = candidate->end - candidate->begin != candidate->live_bytes;
         if (widened && widened_rejections == budget) continue;
         const struct gmem_import *entry;
-        const VkResult result = gmem_import(d, candidate, &entry, step);
+        const VkResult result = gmem_import(d, candidate->begin, candidate->end, widened,
+                                             GMEM_IMPORT_MAX, &entry, step);
         if (result != VK_SUCCESS) return result;
         if (!entry) {
             if (widened) ++widened_rejections;
@@ -366,7 +451,8 @@ static VkResult gmem_backing(struct dm_m4_draw *d, const struct dm_m4_gmem_sourc
     // Do not extend direct raw stores to new ranges when this dispatch can
     // reject them after execution. Read-only raw accesses may still share.
     const int extra = !(d->gmem_writes && (raw_write_fault || binding_fault));
-    const VkResult result = gmem_select_imports(d, extra, &planned, &rejected, step);
+    size_t floor = SIZE_MAX;
+    const VkResult result = gmem_select_imports(d, extra, &planned, &rejected, &floor, step);
     if (result != VK_SUCCESS) return result;
 
     VkDeviceSize imported_bytes = 0, backing_bytes = 0, staged_bytes = 0;
@@ -377,6 +463,9 @@ static VkResult gmem_backing(struct dm_m4_draw *d, const struct dm_m4_gmem_sourc
     if (align < storage_align) align = storage_align;
     if (align < d->limits.minTexelBufferOffsetAlignment) align = d->limits.minTexelBufferOffsetAlignment;
     if (align < GMEM_ALIGN) align = GMEM_ALIGN;
+    const uintptr_t host_align = floor == SIZE_MAX ? 0 : gmem_host_import_alignment(d);
+    uintptr_t challenger_begin = 0, challenger_end = 0;
+    size_t best = floor;
     for (uint32_t i = 0; i < runs; ++i) {
         struct gmem_range *r = &d->gmem_ranges[i];
         if (r->imported) {
@@ -398,7 +487,25 @@ static VkResult gmem_backing(struct dm_m4_draw *d, const struct dm_m4_gmem_sourc
             return failure(step, "compute global memory staging size overflow", VK_ERROR_OUT_OF_HOST_MEMORY);
         r->offset += prefix;
         staged_bytes += r->span.size;
+        // Observe cheap metadata in the existing staging pass; at capacity,
+        // do not build a second sorted plan or query private extent for gaps.
+        if (!host_align || r->span.size <= best || !gmem_promotion_worthwhile(r->span.size, floor) ||
+            r->stage_only || !r->span.stable_private_backing || !gmem_exact_candidate(d, r, host_align))
+            continue;
+        const uintptr_t begin = (uintptr_t)r->span.host, end = begin + r->span.size;
+        if (gmem_disjoint_import(d, begin, end) && !gmem_recent_rejection(d, begin, end)) {
+            challenger_begin = begin;
+            challenger_end = end;
+            best = r->span.size;
+        }
     }
+    // Two observations of the same largest challenger, then revalidate its
+    // geometry before replacing anything at the next GMEM submission.
+    const int repeated = d->gmem_challenger_seen && d->gmem_challenger_begin == challenger_begin &&
+        d->gmem_challenger_end == challenger_end;
+    d->gmem_challenger_seen = challenger_end ? (repeated ? 2u : 1u) : 0u;
+    d->gmem_challenger_begin = challenger_begin;
+    d->gmem_challenger_end = challenger_end;
     if (staged_bytes) *usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     const unsigned report = imported > backings ? 4u : imported ? 2u : 1u;
     if (d->gmem_trace || !(d->gmem_reported & report) ||
@@ -425,6 +532,26 @@ static VkResult gmem_plan_buffer(struct dm_m4_draw *d, struct draw_binding *bind
     binding->buffer.buffer = r->imported;
     binding->buffer.offset = offset;
     return VK_SUCCESS;
+}
+
+static int gmem_may_write_import(const struct dm_m4_draw *d, uint32_t bindings)
+{
+    if (!d->gmem_import_count || !d->gmem_count) return 0;
+    // Checked raw stores/atomics require a reflected log and may reach
+    // any imported live entry. The map-only ABI has no raw writes.
+    if (d->gmem_writes) {
+        for (uint32_t i = 0; i < d->gmem_count; ++i)
+            if (d->gmem_ranges[i].imported) return 1;
+        return 0;
+    }
+    // Ordinary SSBO and storage texel writes can share an import even
+    // when the raw operations in the same shader only read.
+    for (uint32_t i = 0; i < bindings; ++i) {
+        const struct draw_binding *b = &d->bindings[i];
+        if (b->writeback && b->gmem_alias && d->gmem_ranges[b->gmem_alias - 1].imported)
+            return 1;
+    }
+    return 0;
 }
 
 static int gmem_split_view(uintptr_t start, size_t size, uintptr_t pos, uintptr_t *next)
