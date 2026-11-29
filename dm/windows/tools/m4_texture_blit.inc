@@ -72,6 +72,7 @@ VkResult dm_m4_texture_blit(struct dm_m4_draw *d, const struct dm_m4_blit_plane 
                            uint32_t flags, const char **step)
 {
     if (step) *step = NULL;
+    if (!d || !planes) return failure(step, "texture blit arguments", VK_ERROR_INITIALIZATION_FAILED);
     const VkImageLayout read = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, write = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const VkPipelineStageFlags transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     const VkAccessFlags read_access = VK_ACCESS_TRANSFER_READ_BIT, write_access = VK_ACCESS_TRANSFER_WRITE_BIT;

@@ -741,9 +741,6 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         smoke_depth_hits = 0;
         dm_m4_draw_watch_samples(draw, smoke_depth_watch);
         texture.upload = &shadow_source.upload;
-    } else if (location) {
-        texture.levels = NULL;
-        texture.upload = &upload;
     }
     VkSamplerCreateInfo opposite = texture.sampler;
     opposite.compareOp = VK_COMPARE_OP_GREATER;
@@ -810,6 +807,34 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     if (location) info.colors[0] = (struct dm_m4_draw_attachment){
         .format = VK_FORMAT_B8G8R8A8_UNORM, .width = SIDE, .height = SIDE, .pixels = {first, sizeof first, PITCH},
     };
+    if (location) {
+        // This fixture's device enables neither capability. Reject at shader validation,
+        // including mesh capability on a fragment stage of an otherwise classic draw.
+        const uint32_t disabled[] = {5283, 5347};
+        struct dm_m4_shader requiring = ps;
+        requiring.capability_count = 1;
+        info.ps.shader = &requiring;
+        for (unsigned i = 0; i < sizeof disabled / sizeof *disabled; ++i) {
+            requiring.capabilities = &disabled[i];
+            if (dm_m4_draw_submit(draw, &info, step) != VK_ERROR_FEATURE_NOT_PRESENT) {
+                *step = "reject shader capability absent from enabled device features";
+                result = VK_ERROR_UNKNOWN;
+                goto done;
+            }
+        }
+        info.ps.shader = &ps;
+        const struct dm_m4_blit_plane planes[2] = {0};
+        if (dm_m4_texture_blit(NULL, planes, 0, 0, step) != VK_ERROR_INITIALIZATION_FAILED ||
+            dm_m4_texture_blit(draw, NULL, 0, 0, step) != VK_ERROR_INITIALIZATION_FAILED) {
+            *step = "reject missing blit context or planes";
+            result = VK_ERROR_UNKNOWN;
+            goto done;
+        }
+        // The rejected capability probes use eager pixels. Begin tracking uploads
+        // for the cache test only with its first real draw.
+        texture.levels = NULL;
+        texture.upload = &upload;
+    }
     result = dm_m4_draw_submit(draw, &info, step);
     if (result != VK_SUCCESS) goto done;
     unsigned visible = 0;
@@ -999,6 +1024,9 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         if (result != VK_SUCCESS) goto done;
         *step = "verify a changed checked backing is uploaded once and then reused";
         if (memcmp(&rgba[2][8], rgba_texel, sizeof rgba_texel) || encoded.materializations != 2) {
+            fprintf(stderr, "[RED] checked sample RGBA=%u,%u,%u,%u expected=%u,%u,%u,%u materializations=%u\n",
+                    rgba[2][8], rgba[2][9], rgba[2][10], rgba[2][11], rgba_texel[0], rgba_texel[1],
+                    rgba_texel[2], rgba_texel[3], encoded.materializations);
             result = VK_ERROR_UNKNOWN;
             goto done;
         }
@@ -1027,7 +1055,7 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         if (result != VK_SUCCESS) goto done;
         const uint8_t zero[4] = {0, 0, 0, shadow ? 255 : 0};
         if (memcmp(&rgba[2][8], zero, sizeof zero) || zs[2][2] != 0.25f) {
-            fprintf(stderr, "null sample readback RGBA: %u %u %u %u\n",
+            fprintf(stderr, "[RED] null sample readback RGBA: %u %u %u %u\n",
                     rgba[2][8], rgba[2][9], rgba[2][10], rgba[2][11]);
             *step = "verify null color and depth-comparison samples return zero";
             result = VK_ERROR_UNKNOWN;

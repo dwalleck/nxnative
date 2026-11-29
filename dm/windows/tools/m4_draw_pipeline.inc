@@ -36,6 +36,10 @@ static VkResult check_shader(const struct dm_m4_draw *d, const struct dm_m4_shad
         return failure(step, "draw shader has an unsupported native viewport index", VK_ERROR_INVALID_SHADER_NV);
     if (need.vk12.shaderOutputViewportIndex && !d->shader_output_viewport_index)
         return failure(step, "draw shader requires shaderOutputViewportIndex", VK_ERROR_FEATURE_NOT_PRESENT);
+    if (need.mesh.meshShader && !d->mesh_shader)
+        return failure(step, "draw shader requires enabled meshShader", VK_ERROR_FEATURE_NOT_PRESENT);
+    if (need.vk12.bufferDeviceAddress && !d->GetBufferDeviceAddress)
+        return failure(step, "draw shader requires enabled bufferDeviceAddress", VK_ERROR_FEATURE_NOT_PRESENT);
     if (need.interlock.fragmentShaderPixelInterlock && !d->pixel_interlock)
         return failure(step, "draw fragment shader requires pixel interlock", VK_ERROR_FEATURE_NOT_PRESENT);
     if (need.rate.shadingRateImage && !d->CmdBindShadingRateImageNV)
