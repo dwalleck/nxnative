@@ -520,7 +520,7 @@ For a windowed run, set `DM_CAPTURE_DIR` to an existing, writable directory rese
 
 #### Screening a forest experiment before a timed pair
 
-Use the campaign's **external** work directory (`%FOREST%`, containing `harness`, `runs` and `builds`) and its Python environment. The following commands do not require a new capture:
+For the shadow replay, `%FOREST%` must be the archived `forest-8h-01` campaign directory, containing `builds\TicketFour`, `extension-4h-01\alias-next` and `route_lease.py`. Use its Python environment and native ARM64 toolchain. [The fixture pins](../dm/windows/tools/ticket_inputs.py) verify the historical inputs before building. The integration checkout is not a renderer source for this fixture: the replay control uses the archived TicketFour schema and only the candidate adds the alias overlay. The following commands do not require a new capture:
 
 ```bat
 python scripts\windows_shadow_replay.py --root "%FOREST%" --overlay "%FOREST%\extension-4h-01\alias-next" --output "%FOREST%\retro-shadow-replay"
@@ -529,7 +529,14 @@ python scripts\windows_forest_campaign.py "%FOREST%\RetroBand" status
 
 The first command uses the real Windows GPU without creating a surface. It rebuilds the Ticket parent and a candidate overlay from verified sources on first use; later runs verify the cached executables and codec. Each run keeps both logs and `result.json`. Check the depth bytes on the distinct-registration draw and the readbacks after dirty and recommitted backing. Replay duration is not save-load or frame time.
 
-For per-range attribution, build a **separate** diagnostic host with `scripts/windows_texture_trace.py build --parent <TicketFour> --parent-identity <pinned-sha256-of-identity.json> --out <new-directory> --vcvars <vcvarsarm64.bat> --llvm-bin <clangarm64-bin>`. Keep its `provenance.json`. Pass `--observer-build <that-directory>` to the shadow replay to compare the observer's fenced copy counts against Vulkan. Its offscreen stream uses draw boundaries, **not** gameplay presents.
+For per-range attribution, build a **separate** diagnostic host from the same unmodified TicketFour archive, not the alias overlay. Set `%VCVARS_ARM64%` and `%LLVM_BIN%` to the native `vcvarsarm64.bat` and Clang ARM64 `bin` paths:
+
+```bat
+set "TICKET_PARENT_ID=d4a97ebf9e118c3d98243d753b739a6974e67fec6866def599bc42b458c357eb"
+python scripts\windows_texture_trace.py build --parent "%FOREST%\builds\TicketFour" --parent-identity "%TICKET_PARENT_ID%" --out "%WORK%\ticket-observer" --vcvars "%VCVARS_ARM64%" --llvm-bin "%LLVM_BIN%"
+```
+
+Use a new external output directory and keep its `provenance.json`. Omit both compiler flags to stage and verify the hook sources without compiling. Pass `--observer-build "%WORK%\ticket-observer"` to the shadow replay **after compiling** to compare the observer's fenced copy counts against Vulkan. Its offscreen stream uses draw boundaries, **not** gameplay presents.
 
 On a real route use the diagnostic executable with the pinned launcher's `--diagnostic --env DM_M4_TICKET_SIDECAR=<new-absolute-file>`. Do not use this binary for timing. Run `scripts/windows_texture_trace.py reduce --sidecar <file> --provenance <provenance.json> --console <host.log> --first <present> --last <present> --output <new-report.json>`. The TSV identifies the backing range and both registrations. Count completed copies and bytes, not successful clean probes. Partial coverage is explicitly unknown; ordinary interleaved console lines are not a replacement for a missing seal.
 

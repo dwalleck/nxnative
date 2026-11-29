@@ -1,7 +1,8 @@
 """Stage/build the sidecar-enabled TicketFour diagnostic executable, not a timing executable.
 
 Use the pinned route launcher with --diagnostic --env DM_M4_TICKET_SIDECAR=<new absolute path>.
-This tool never runs the player. It stages from a verified parent, not the working tree or inherited objects.
+This tool never runs the player. It stages the archived forest-8h-01 TicketFour sources,
+not the integration checkout, alias-next overlay or inherited objects.
 """
 
 import argparse
@@ -12,6 +13,8 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+
+from ticket_inputs import TICKET_FOUR_IDENTITY, read_ticket_four
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -137,14 +140,9 @@ def stage(parent, output, expected_identity):
     parent, output = parent.resolve(), output.resolve()
     require(not output.is_relative_to(REPO) and not output.is_relative_to(parent),
             'output must be outside both the checkout and the production build')
-    identity_path = parent / 'identity.json'
-    raw_identity = identity_path.read_bytes()
-    require(SHA.fullmatch(expected_identity) and sha256(raw_identity).hexdigest() == expected_identity,
-            'production identity.json does not match --parent-identity')
-    pin = json.loads(raw_identity)
-    require(pin['label'] == 'TicketFour', 'expected the pinned TicketFour parent')
-    raw_manifest = (parent / 'source.sha256').read_bytes()
-    require(sha256(raw_manifest).hexdigest() == pin['source_pin'], 'production source manifest changed')
+    pin, raw_manifest = read_ticket_four(parent, '--parent to the TicketFour build directory')
+    require(expected_identity == TICKET_FOUR_IDENTITY,
+            f'--parent-identity must match the archived TicketFour identity: {TICKET_FOUR_IDENTITY}')
     for key, name in ARTIFACTS.items():
         require(file_digest(parent / 'new' / name) == pin[key], f'production {name} changed')
 
@@ -211,8 +209,8 @@ cl /nologo /std:c11 /O2 /W4 /WX /I "%TICKET_INCLUDE%" /Fe:m4_ticket_writer_smoke
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--parent', required=True, type=Path, help='verified TicketFour production build directory')
-    parser.add_argument('--parent-identity', required=True, help='pinned SHA-256 of parent identity.json')
+    parser.add_argument('--parent', required=True, type=Path, help='archived forest-8h-01/builds/TicketFour directory')
+    parser.add_argument('--parent-identity', required=True, help=f'archived identity.json SHA-256: {TICKET_FOUR_IDENTITY}')
     parser.add_argument('--out', required=True, type=Path, help='new external directory')
     parser.add_argument('--vcvars', type=Path, help='build using this ARM64 vcvars batch; otherwise only stage')
     parser.add_argument('--llvm-bin', type=Path, help='ARM64 LLVM bin directory, required with --vcvars')
