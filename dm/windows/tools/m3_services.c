@@ -2621,7 +2621,8 @@ TEXTURE_CLEAR(i, DM_M4_CLEAR_INT)
 TEXTURE_CLEAR(u, DM_M4_CLEAR_UINT)
 #undef TEXTURE_CLEAR
 void nvn_clear_ds(struct command_buffer *c, float depth, unsigned write, int stencil, int smask) {
-    struct dm_m4_clear r = {.type = DM_M4_CLEAR_DEPTH_STENCIL, .mask = !!write, .stencil_mask = (uint8_t)smask};
+    struct dm_m4_clear r = {.type = DM_M4_CLEAR_DEPTH_STENCIL, .mask = (NVNboolean)write != 0,
+        .stencil_mask = (uint8_t)smask};
     memcpy(&r.value[0], &depth, sizeof(depth));
     r.value[1] = (uint32_t)stencil;
     record_clear(c, r);
