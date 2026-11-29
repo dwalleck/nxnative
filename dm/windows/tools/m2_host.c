@@ -2,6 +2,7 @@
 #include "m2_host.h"
 #include "m4_window.h"
 #include "m4_phase.h"
+#include "win_native_arm64.h"
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #include <inttypes.h>
@@ -1380,8 +1381,7 @@ static void read_profile(const char *path, uint64_t *size, uint64_t *stack, uint
 }
 
 int main(int argc, char **argv) {
-    USHORT proc, native;
-    if (!IsWow64Process2(GetCurrentProcess(), &proc, &native) || proc != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_ARM64)
+    if (!dm_win_native_arm64())
         dm_fail("requires a native Windows ARM64 executable");
     if (argc < 4 || argc - 3 > ARRAYSIZE(modules))
         dm_fail("usage: m2_host <game.tsv|--fixture> <rewrite dir> <module>... (in load order)");

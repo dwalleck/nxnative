@@ -75,13 +75,13 @@ Measured 2026-11-28 on the RTX Spark N1X (Windows `10.0.28000.3620`, NVIDIA `621
 | 3 | Every host-visible type is coherent and imported memory behaves the same: a CPU write is visible to the GPU with no flush and a GPU write is visible to the CPU after the fence with no invalidate | Stop treating mapped imports as non-coherent on Windows ([memory](reference/memory.md#every-host-visible-memory-type-on-windows-arm64-is-coherent)) |
 | 4 | `VK_EXT_memory_budget` is offered; both heaps report usage 0 before the game starts | The ceiling still needs a deliberate stress run |
 | 5 | The 288 MiB D16 class: `vkBindImageMemory` 6.3 ms, `vkFreeMemory` 13.6 ms. 2048² RGBA8 frees in 1.1 ms, a 1920×1080 output in 0.8 ms; create and allocate are under 0.5 ms | Freeing dominates: reuse or suballocate. This matches the archive's 26.56 s attributed to freeing Vulkan memory |
-| 6 | An empty submit with a fence wait costs 0.10–0.15 ms, a submit alone 0.02 ms, and 0.012–0.04 ms per command in a batch of eight | A per-draw wait is about 0.1 ms. At the archive's ~1,900 draws a frame that is roughly 0.2 s a frame: worth batching, and far from the seconds observed |
+| 6 | With simultaneous command-buffer use enabled, an empty submit plus fence wait averaged 0.087 ms, submit alone 0.020 ms (200 samples each), and a fenced batch of eight 0.011 ms per command (25 batches) | The isolated wait is on the order of 0.1 ms, not the seconds observed in draw preparation |
 | 10 | 20 cores in two `EfficiencyClass` groups, masks `0x07C1F` and `0xF83E0`, exactly NVIDIA's documented N1X layout | Discover cores by class as NVIDIA advises; no pinning work |
 
 ### What these answers change
 
 - **Q5 is the cheapest real gain on the list**, and the archive already agrees: the cost is in freeing and re-creating large images across draws, not in submitting them.
-- **Q6 bounds the per-draw wait.** Batching removes about 0.2 s of a multi-second frame, so it is a follow-up, not the fix.
+- **Q6 measures submission overhead, not game speed.** The corrected `submit` and `coherence` captures are in the external work folder's `review-fixes-20261129-095257/probe-{submit,coherence}.log`; the coherence command pool allows re-recording after each fence. The older submit-alone timing is superseded.
 - **Q3 removes work.** Any flush or invalidate the Windows backend performs for mapped imports is unnecessary on this driver.
 - **Q1 adds a hazard**, now an open question: a valid import rejected for budget, which [`gmem_import_result`](../dm/windows/tools/m4_gmem_import.inc) turns into the staged fallback, has not been tested for the same after-effect inside the game.
 
