@@ -60,7 +60,8 @@ static VkResult prepare_storage_image(struct dm_m4_draw *d, const struct dm_m4_s
             prior->format == src->format && prior->width == src->width && prior->height == src->height &&
             prior->depth == src->depth) {
             image = candidate;
-            break;
+            // A matching read-only view may still overlap other staged views.
+            continue;
         }
         if ((writable || candidate->writeback) && overlap(prior->pixels.data, prior->pixels.size, p->data, p->size))
             return failure(step, "overlapping compute storage image planes", VK_ERROR_FEATURE_NOT_PRESENT);

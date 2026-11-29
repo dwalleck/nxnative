@@ -10,6 +10,7 @@
 // Every measurement prints the device and driver it was taken on, so a number is never read out of context.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "win_native_arm64.h"
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -60,11 +61,6 @@ static void report(const char *label, const double *v, unsigned n) {
     printf("  %-36s mean=%8.3f ms  p50=%8.3f  p95=%8.3f  (n=%u)\n", label, sum / (double)n, s[n / 2],
            s[(unsigned)((double)(n - 1) * 0.95)], n);
     free(s);
-}
-static int native_arm64(void) {
-    USHORT process = 0, native = 0;
-    if (!IsWow64Process2(GetCurrentProcess(), &process, &native)) return 0;
-    return process == IMAGE_FILE_MACHINE_UNKNOWN && native == IMAGE_FILE_MACHINE_ARM64;
 }
 // The first memory type in bits that is device local: where an image lands.
 static uint32_t device_type(const VkPhysicalDeviceMemoryProperties *memory, uint32_t bits) {
@@ -171,10 +167,10 @@ static void open_device(struct device *d, enum probe_requirement requirement) {
     uint32_t enabled_count = 0;
     if (d->host_import) {
         enabled[enabled_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
-        const VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
         VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = (void *)&host };
+            .pNext = &host };
         properties2(d->gpu, &p);
         d->import_alignment = host.minImportedHostPointerAlignment;
         printf("host_pointer_import alignment=%" PRIu64 " bytes\n", (uint64_t)d->import_alignment);
@@ -204,7 +200,7 @@ static void close_device(struct device *d) {
 /* ---- topology: what Windows reports against NVIDIA's documented masks (Q10) ------------------------------------ */
 
 static void probe_topology(void) {
-    printf("native_arm64=%s pointer=%" PRIu64 " bits\n", native_arm64() ? "yes" : "no",
+    printf("native_arm64=%s pointer=%" PRIu64 " bits\n", dm_win_native_arm64() ? "yes" : "no",
            (uint64_t)(sizeof(void *) * 8));
     SYSTEM_INFO si;
     GetNativeSystemInfo(&si);
@@ -257,11 +253,11 @@ static void print_types(const VkPhysicalDeviceMemoryProperties *memory) {
     }
 }
 
-static void probe_memory(int only_import) {
+enum import_case { IMPORT_ALL, IMPORT_UNCACHED, IMPORT_CACHED, IMPORT_UNOFFERED };
+
+static void probe_memory(enum import_case which) {
     struct device d;
     open_device(&d, BASIC_DEVICE);
-    const PFN_vkGetMemoryHostPointerPropertiesEXT get_pointer_props = host_pointer_api(&d);
-    if (!get_pointer_props) fail("missing vkGetMemoryHostPointerPropertiesEXT");
     printf("memory_heaps=%u memory_types=%u\n", d.memory.memoryHeapCount, d.memory.memoryTypeCount);
     for (uint32_t h = 0; h < d.memory.memoryHeapCount; ++h)
         printf("heap=%u size=%.2f GiB flags=0x%x\n", h, (double)d.memory.memoryHeaps[h].size / (double)GIB,
@@ -275,18 +271,6 @@ static void probe_memory(int only_import) {
     DEVICE(d, vkGetBufferMemoryRequirements);
     DEVICE(d, vkAllocateMemory);
     DEVICE(d, vkFreeMemory);
-    const VkExternalMemoryBufferCreateInfo ext = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
-    const VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VK(vkCreateBuffer(d.device, &ci, NULL, &buffer));
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(d.device, buffer, &req);
-    void *host = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!host) fail("host allocation failed");
-    memset(host, 0x5a, (size_t)size);
     // A buffer with no import handle: its requirements cover every type the driver would place it in.
     // Allocated before any import is attempted, so a rejection here is about the type and nothing else.
     const VkBufferCreateInfo plain_ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
@@ -313,20 +297,48 @@ static void probe_memory(int only_import) {
     }
     if (!d.host_import) puts("import_query=extension not offered");
     else {
+        const PFN_vkGetMemoryHostPointerPropertiesEXT get_pointer_props = host_pointer_api(&d);
+        if (!get_pointer_props) fail("missing vkGetMemoryHostPointerPropertiesEXT");
+        const VkExternalMemoryBufferCreateInfo ext = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
+        VkBufferCreateInfo ci = plain_ci;
+        ci.pNext = &ext;
+        VkBuffer buffer;
+        VK(vkCreateBuffer(d.device, &ci, NULL, &buffer));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(d.device, buffer, &req);
+        const VkDeviceSize allocation = (req.size + d.import_alignment - 1) & ~(d.import_alignment - 1);
+        void *host = VirtualAlloc(NULL, (SIZE_T)allocation, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!host || (uintptr_t)host % d.import_alignment) fail("aligned host allocation failed");
+        memset(host, 0x5a, (size_t)allocation);
         VkMemoryHostPointerPropertiesEXT pointer = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
         const VkResult query = get_pointer_props(d.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                                                  host, &pointer);
         printf("import_query=%s accepted_type_bits=0x%x buffer_type_bits=0x%x required=%" PRIu64 " bytes\n",
                query == VK_SUCCESS ? "ok" : "failed", query == VK_SUCCESS ? pointer.memoryTypeBits : 0u,
                req.memoryTypeBits, (uint64_t)req.size);
+        unsigned selected = 0;
         for (uint32_t t = 0; query == VK_SUCCESS && t < d.memory.memoryTypeCount; ++t) {
             if (!(req.memoryTypeBits & (UINT32_C(1) << t))) continue;
-            if (only_import >= 0 && (int)t != only_import) continue;
+            const int offered = (pointer.memoryTypeBits & (UINT32_C(1) << t)) != 0;
+            const VkMemoryPropertyFlags flags = d.memory.memoryTypes[t].propertyFlags;
+            const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (which == IMPORT_UNOFFERED && offered) continue;
+            if (which == IMPORT_CACHED || which == IMPORT_UNCACHED) {
+                if (!offered || (flags & coherent) != coherent ||
+                    !!(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != (which == IMPORT_CACHED)) continue;
+            }
+            ++selected;
+            if (!offered) {
+                printf("import_type=%u flags=0x%x offered=no skipped (not a valid import type)\n", t, flags);
+                if (which != IMPORT_ALL) break;
+                continue;
+            }
             const VkImportMemoryHostPointerInfoEXT import = {
                 .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
                 .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = host };
             const VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
-                .allocationSize = size, .memoryTypeIndex = t };
+                .allocationSize = allocation, .memoryTypeIndex = t };
             VkDeviceMemory imported = VK_NULL_HANDLE;
             const VkResult r = vkAllocateMemory(d.device, &info, NULL, &imported);
             printf("import_type=%u flags=0x%x offered=%s result=%s (%d)\n", t,
@@ -334,7 +346,11 @@ static void probe_memory(int only_import) {
                    (pointer.memoryTypeBits & (UINT32_C(1) << t)) ? "yes" : "no",
                    r == VK_SUCCESS ? "ok" : "rejected", (int)r);
             if (r == VK_SUCCESS) vkFreeMemory(d.device, imported, NULL);
+            if (which != IMPORT_ALL) break;
         }
+        if (query == VK_SUCCESS && !selected) puts("import_case=no matching memory type");
+        vkDestroyBuffer(d.device, buffer, NULL);
+        VirtualFree(host, 0, MEM_RELEASE);
     }
     vkDestroyBuffer(d.device, plain, NULL);
     // The same allocations again, after the import attempts: does an import leave the device short?
@@ -348,8 +364,6 @@ static void probe_memory(int only_import) {
         vkFreeMemory(d.device, m, NULL);
         printf("alloc_after_import_type=%u ok\n", t);
     }
-    vkDestroyBuffer(d.device, buffer, NULL);
-    VirtualFree(host, 0, MEM_RELEASE);
 
     // What the driver says it can afford, before the game has asked for anything (Q4's starting point).
     PFN_vkEnumerateDeviceExtensionProperties extensions_api = (PFN_vkEnumerateDeviceExtensionProperties)
@@ -455,7 +469,7 @@ static void probe_coherence(void) {
     const uint32_t words = (uint32_t)(size / 4);
     const uint32_t pattern = 0xA5A5A5A5u;
     const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex = d.family };
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = d.family };
     VkCommandPool pool;
     VK(vkCreateCommandPool(d.device, &pci, NULL, &pool));
     const VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -700,12 +714,13 @@ static void probe_submit(void) {
         .queueFamilyIndex = d.family };
     VkCommandPool pool;
     VK(vkCreateCommandPool(d.device, &pci, NULL, &pool));
-    enum { BATCH = 64 };
+    enum { BATCH = 8 };
     const VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = pool, .commandBufferCount = BATCH };
     VkCommandBuffer cmds[BATCH];
     VK(vkAllocateCommandBuffers(d.device, &cai, cmds));
-    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT };
     for (unsigned i = 0; i < BATCH; ++i) {
         VK(vkBeginCommandBuffer(cmds[i], &begin));
         VK(vkEndCommandBuffer(cmds[i]));
@@ -752,19 +767,19 @@ static void probe_submit(void) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "sampled-reuse")) {
-        if (!native_arm64()) fail("not running as a native ARM64 process");
+        if (!dm_win_native_arm64()) fail("not running as a native ARM64 process");
         probe_sampled_reuse(argv[2], 1024);
         probe_sampled_reuse(argv[2], 1536);
         return 0;
     }
-    if (argc != 2) fail("usage: n1x_probe topology|memory|memory-reject|memory-import|coherence|alloc|submit or sampled-reuse <shader.spv>");
-    if (!native_arm64()) fail("not running as a native ARM64 process");
+    if (argc != 2) fail("usage: n1x_probe topology|memory|memory-reject|memory-import|memory-bad|coherence|alloc|submit or sampled-reuse <shader.spv>");
+    if (!dm_win_native_arm64()) fail("not running as a native ARM64 process");
     const char *const mode = argv[1];
     if (!strcmp(mode, "topology")) probe_topology();
-    else if (!strcmp(mode, "memory")) probe_memory(-1);
-    else if (!strcmp(mode, "memory-reject")) probe_memory(2);
-    else if (!strcmp(mode, "memory-import")) probe_memory(3);
-    else if (!strcmp(mode, "memory-bad")) probe_memory(0);
+    else if (!strcmp(mode, "memory")) probe_memory(IMPORT_ALL);
+    else if (!strcmp(mode, "memory-reject")) probe_memory(IMPORT_UNCACHED);
+    else if (!strcmp(mode, "memory-import")) probe_memory(IMPORT_CACHED);
+    else if (!strcmp(mode, "memory-bad")) probe_memory(IMPORT_UNOFFERED);
     else if (!strcmp(mode, "coherence")) probe_coherence();
     else if (!strcmp(mode, "alloc")) probe_alloc();
     else if (!strcmp(mode, "submit")) probe_submit();

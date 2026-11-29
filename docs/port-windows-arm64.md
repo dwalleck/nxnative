@@ -472,7 +472,7 @@ The sampled-image counters distinguish first allocations (`sample_image_allocate
 
 `sample_depth_alias_shared` counts bindings, not allocations: a second shadow texture registration selected the same active read-only image. The decoder, backing span, generation, layout, and Vulkan view must agree. Pending uploads then read the same source; an active image carried over from a prior draw must still match its saved bytes. An inactive image never qualifies by address alone. The descriptors retain their own samplers.
 
-`sample_reused_bytes` and `sample_compared_bytes` count the encoded bytes requested on each validation path (one side of a comparison, not measured memory traffic). Each resident sampled image needs one successful byte comparison before it can reuse that result. Windows write-watch tracks CPU stores to the guest reservation; overlapping checks retain each other's dirty-page evidence. A remap, a changed or uncertain GPU-writer generation, any dirty covering page, or an unavailable token forces a byte comparison. Spans smaller than one page always compare. Read-only Vulkan submissions do not invalidate the proof; shaders allowed to write imported guest memory do, even when their writes turn out to be elsewhere.
+`sample_reused_bytes` and `sample_compared_bytes` count the encoded bytes requested on each validation path (one side of a comparison, not measured memory traffic). Each resident sampled image needs one successful byte comparison before it can reuse that result. Windows write-watch tracks CPU stores to the guest reservation; overlapping checks retain each other's dirty-page evidence. A backing or protection change on any covering page, a changed or uncertain GPU-writer generation, a dirty covering page, or an unavailable token forces a byte comparison. VM changes solely to other pages leave the proof intact. Spans smaller than one page always compare. Read-only Vulkan submissions do not invalidate the proof; shaders allowed to write imported guest memory do, even when their writes turn out to be elsewhere.
 
 `diff` times the CPU search after the readback fence. For tightly packed single-plane targets of at least 4 MiB, it skips matching 64 KiB groups with NEON, then refines the two ends to the original 4 KiB copy boundaries. The last group may be short. Padded rows and depth formats with undefined X8 bits keep their texel-aware comparisons.
 
@@ -485,6 +485,8 @@ The sampled-image counters distinguish first allocations (`sample_image_allocate
 The phases do not cover the frame. Recording, uploads and driver time outside these calls are unmeasured, so compare a phase against the present interval, not against 100% of it.
 
 #### Repeat the Vulkan replay fixtures
+
+From the ARM64 build scratch directory after `build_host.cmd`, run [`build_texture_watch_smoke.cmd`](../dm/windows/tools/build_texture_watch_smoke.cmd) and `m2_texture_watch_smoke.exe` to check write-watch proofs with real Windows mappings. The smoke needs neither title data nor a Vulkan device.
 
 After `build_host.cmd`, in the ARM64 build scratch directory, set `DM_VK_SHADERS` to the offline library and run [the smoke](../dm/windows/tools/m4_shader_smoke.c):
 
@@ -518,7 +520,7 @@ For a windowed run, set `DM_CAPTURE_DIR` to an existing, writable directory rese
 
 #### Screening a forest experiment before a timed pair
 
-Use the campaign's **external** work directory (`%FOREST%`, containing `harness`, `runs` and `builds`) and its Python environment. The following commands do not require a new capture:
+For the shadow replay, `%FOREST%` must be the archived `forest-8h-01` campaign directory, containing `builds\TicketFour`, `extension-4h-01\alias-next` and `route_lease.py`. Use its Python environment and native ARM64 toolchain. [The fixture pins](../dm/windows/tools/ticket_inputs.py) verify the historical inputs before building. The integration checkout is not a renderer source for this fixture: the replay control uses the archived TicketFour schema and only the candidate adds the alias overlay. The following commands do not require a new capture:
 
 ```bat
 python scripts\windows_shadow_replay.py --root "%FOREST%" --overlay "%FOREST%\extension-4h-01\alias-next" --output "%FOREST%\retro-shadow-replay"
@@ -527,7 +529,14 @@ python scripts\windows_forest_campaign.py "%FOREST%\RetroBand" status
 
 The first command uses the real Windows GPU without creating a surface. It rebuilds the Ticket parent and a candidate overlay from verified sources on first use; later runs verify the cached executables and codec. Each run keeps both logs and `result.json`. Check the depth bytes on the distinct-registration draw and the readbacks after dirty and recommitted backing. Replay duration is not save-load or frame time.
 
-For per-range attribution, build a **separate** diagnostic host with `scripts/windows_texture_trace.py build --parent <TicketFour> --parent-identity <pinned-sha256-of-identity.json> --out <new-directory> --vcvars <vcvarsarm64.bat> --llvm-bin <clangarm64-bin>`. Keep its `provenance.json`. Pass `--observer-build <that-directory>` to the shadow replay to compare the observer's fenced copy counts against Vulkan. Its offscreen stream uses draw boundaries, **not** gameplay presents.
+For per-range attribution, build a **separate** diagnostic host from the same unmodified TicketFour archive, not the alias overlay. Set `%VCVARS_ARM64%` and `%LLVM_BIN%` to the native `vcvarsarm64.bat` and Clang ARM64 `bin` paths:
+
+```bat
+set "TICKET_PARENT_ID=d4a97ebf9e118c3d98243d753b739a6974e67fec6866def599bc42b458c357eb"
+python scripts\windows_texture_trace.py build --parent "%FOREST%\builds\TicketFour" --parent-identity "%TICKET_PARENT_ID%" --out "%WORK%\ticket-observer" --vcvars "%VCVARS_ARM64%" --llvm-bin "%LLVM_BIN%"
+```
+
+Use a new external output directory and keep its `provenance.json`. Omit both compiler flags to stage and verify the hook sources without compiling. Pass `--observer-build "%WORK%\ticket-observer"` to the shadow replay **after compiling** to compare the observer's fenced copy counts against Vulkan. Its offscreen stream uses draw boundaries, **not** gameplay presents.
 
 On a real route use the diagnostic executable with the pinned launcher's `--diagnostic --env DM_M4_TICKET_SIDECAR=<new-absolute-file>`. Do not use this binary for timing. Run `scripts/windows_texture_trace.py reduce --sidecar <file> --provenance <provenance.json> --console <host.log> --first <present> --last <present> --output <new-report.json>`. The TSV identifies the backing range and both registrations. Count completed copies and bytes, not successful clean probes. Partial coverage is explicitly unknown; ordinary interleaved console lines are not a replacement for a missing seal.
 

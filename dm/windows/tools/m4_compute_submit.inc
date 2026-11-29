@@ -81,21 +81,27 @@ static VkResult check_compute_aliases(const struct dm_m4_draw *d, uint32_t bindi
     }
     for (uint32_t i = 0; i < d->sample_count; ++i) {
         const struct draw_sample *sample = &d->samples[i];
-        for (uint32_t k = 0; k < sample->image.levels; ++k) {
-            const struct draw_transfer *t = &sample->levels[k];
-            const void *data = sample->pixels[k].data;
-            const size_t size = t->row + (t->rows - 1) * t->pitch;
-            for (uint32_t j = 0; j < d->storage_image_count; ++j) {
-                const struct draw_storage_image *image = &d->storage_images[j];
-                if (!image->writeback) continue;
-                const struct draw_transfer *p = &image->transfer;
-                if (overlap(data, size, image->writeback, p->row + (p->rows - 1) * p->pitch))
-                    return failure(step, "overlapping compute sampled and writable image planes", VK_ERROR_FEATURE_NOT_PRESENT);
-            }
-            for (uint32_t j = 0; j < bindings; ++j) {
-                const struct draw_binding *buffer = &d->bindings[j];
-                if (overlap(data, size, buffer->writeback, buffer->writeback ? buffer->size : 0))
-                    return failure(step, "overlapping compute sampled image and writable buffer", VK_ERROR_FEATURE_NOT_PRESENT);
+        const uint32_t levels = sample->image.levels;
+        const uint32_t layers = image_layer_count(sample->image.array_layers, sample->image.cube);
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const struct dm_m4_draw_pixels *planes = sample->pixels + (size_t)layer * levels;
+            for (uint32_t k = 0; k < levels; ++k) {
+                const struct draw_transfer *t = &sample->levels[k];
+                const struct dm_m4_draw_pixels *p = &planes[k];
+                const size_t pitch = p->row_pitch ? p->row_pitch : t->row;
+                const size_t size = t->row + (t->rows - 1) * pitch;
+                for (uint32_t j = 0; j < d->storage_image_count; ++j) {
+                    const struct draw_storage_image *image = &d->storage_images[j];
+                    if (!image->writeback) continue;
+                    const struct draw_transfer *dst = &image->transfer;
+                    if (overlap(p->data, size, image->writeback, dst->row + (dst->rows - 1) * dst->pitch))
+                        return failure(step, "overlapping compute sampled and writable image planes", VK_ERROR_FEATURE_NOT_PRESENT);
+                }
+                for (uint32_t j = 0; j < bindings; ++j) {
+                    const struct draw_binding *buffer = &d->bindings[j];
+                    if (buffer->writeback && overlap(p->data, size, buffer->writeback, buffer->size))
+                        return failure(step, "overlapping compute sampled image and writable buffer", VK_ERROR_FEATURE_NOT_PRESENT);
+                }
             }
         }
     }

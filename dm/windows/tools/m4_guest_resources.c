@@ -2166,7 +2166,7 @@ const char *dm_m4_guest_resources_writeback(struct dm_m4_guest_resources *worksp
                 }
             }
         }
-        struct attachment_candidate *c = &w->candidate;
+        const struct attachment_candidate *c = &w->candidate;
         uint8_t *guest = (uint8_t *)view->storage + view->view_offset;
         const uint32_t rows = (view->height + view->bh - 1) / view->bh;
         if (c->stream) {
@@ -2180,15 +2180,14 @@ const char *dm_m4_guest_resources_writeback(struct dm_m4_guest_resources *worksp
                                  attachment_snapshot(c->entry, c->encoded_size));
             continue;
         }
+        // Mirror the fenced, repacked rows, not a later read of live storage.
+        // Keep the snapshot's pre-draw GOB padding for the next validation.
+        uint8_t *snapshot = c->encoded_size ? attachment_snapshot(c->entry, c->encoded_size) : NULL;
         if (!view->pitch && nvn_swizzle_changed(&view->desc, view->level, view->layer,
-                view->slice, view->depth ? view->depth : 1, w->pixels, w->row_pitch, view->storage)) {
+                view->slice, view->depth ? view->depth : 1, w->pixels, w->row_pitch, view->storage, snapshot)) {
             workspace->writeback = NULL;
             return "NVN draw resources: failed to reswizzle Vulkan output to guest storage";
         }
-        // The generic encoder does not mirror an encoded snapshot. Leave the
-        // slot invalid rather than recapture guest bytes that could differ
-        // from the linear output (and the GPU token naming that output).
-        c->entry = NULL;
     }
     // Publish nothing if any writeback failed. No preparation or failed
     // submission can turn the retained bytes into a proof of reuse.

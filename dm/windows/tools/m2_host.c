@@ -2,6 +2,7 @@
 #include "m2_host.h"
 #include "m4_window.h"
 #include "m4_phase.h"
+#include "win_native_arm64.h"
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #include <inttypes.h>
@@ -147,7 +148,7 @@ static void protect(void *address, size_t size, DWORD permission) {
     advance_access_generation(affects_heap);
     if (!VirtualProtect(address, size, permission, &old)) dm_fail("VirtualProtect: %lu", GetLastError());
     advance_access_generation(affects_heap);
-    texture_watch_invalidate();
+    texture_watch_invalidate((uintptr_t)address, size);
     ReleaseSRWLockExclusive(&texture_watch_lock);
     dm_guest_gpu_unmap_end();
 }
@@ -156,7 +157,7 @@ static void commit(uint64_t address, uint64_t size) {
     AcquireSRWLockExclusive(&texture_watch_lock);
     if (!VirtualAlloc((void *)(uintptr_t)address, size, MEM_COMMIT, PAGE_READWRITE))
         dm_fail("VirtualAlloc commit %#" PRIx64 " + %#" PRIx64 ": %lu", address, size, GetLastError());
-    texture_watch_invalidate();
+    texture_watch_invalidate((uintptr_t)address, size);
     ReleaseSRWLockExclusive(&texture_watch_lock);
     // Committing PAGE_READWRITE cannot revoke an existing positive access
     // proof. There are no cached failures; newly accessible pages are queried.
@@ -173,7 +174,7 @@ static void decommit(uint64_t address, uint64_t size) {
     if (!VirtualFree((void *)(uintptr_t)address, size, MEM_DECOMMIT))
         dm_fail("VirtualFree decommit %#" PRIx64 " + %#" PRIx64 ": %lu", address, size, GetLastError());
     advance_access_generation(affects_heap);
-    texture_watch_invalidate();
+    texture_watch_invalidate((uintptr_t)address, size);
     ReleaseSRWLockExclusive(&texture_watch_lock);
     dm_guest_gpu_unmap_end();
 }
@@ -1380,8 +1381,7 @@ static void read_profile(const char *path, uint64_t *size, uint64_t *stack, uint
 }
 
 int main(int argc, char **argv) {
-    USHORT proc, native;
-    if (!IsWow64Process2(GetCurrentProcess(), &proc, &native) || proc != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_ARM64)
+    if (!dm_win_native_arm64())
         dm_fail("requires a native Windows ARM64 executable");
     if (argc < 4 || argc - 3 > ARRAYSIZE(modules))
         dm_fail("usage: m2_host <game.tsv|--fixture> <rewrite dir> <module>... (in load order)");

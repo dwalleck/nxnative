@@ -8,8 +8,9 @@
 // The returned sequence is a new baseline for this exact ptr/len, or 0 if
 // unavailable. Pass the sequence paired with the retained snapshot as prior
 // (initially 0). *clean is 1 only if that span is proven unchanged since prior;
-// otherwise compare/copy as usual. Lost history, remaps, possible direct GPU
-// writes and writes anywhere in a covering page all prevent a clean proof.
+// otherwise compare/copy as usual. Lost history, possible direct GPU writes
+// and backing/protection changes or CPU stores on any covering page prevent
+// a clean proof. Changes solely to other pages do not invalidate this span.
 // This is not a fence for writers racing the caller's use of the backing.
 uint64_t dm_texture_watch(const void *ptr, size_t len, uint64_t prior, int *clean);
 

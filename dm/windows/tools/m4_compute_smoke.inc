@@ -1,3 +1,178 @@
+static VkResult compute_alias_cases(struct dm_m4_draw *draw, const struct dm_m4_shader *shader,
+                                    unsigned cube, const char **step)
+{
+    enum { MIPS = 2, SIDE = 6, TEXEL = 4, PITCH = 32, END_WORD = (2 * PITCH + 3 * TEXEL) / TEXEL };
+    const uint8_t color[TEXEL] = {27, 119, 198, 241};
+    const uint32_t layers = cube ? 6u : 2u;
+    uint32_t backing[6 * MIPS][SIDE * SIDE] = {{0}};
+    struct dm_m4_draw_pixels planes[6 * MIPS];
+    for (uint32_t i = 0; i < layers * MIPS; ++i)
+        planes[i] = (struct dm_m4_draw_pixels){backing[i], sizeof backing[i], 0};
+    const uint32_t last = layers * MIPS - 1;
+    planes[last].row_pitch = PITCH;
+    uint32_t *center = backing[last] + PITCH / TEXEL + 1;
+    memcpy(center, color, sizeof color);
+    const struct dm_m4_draw_sampled_image texture = {
+        .format = VK_FORMAT_R8G8B8A8_UNORM, .width = SIDE, .height = SIDE, .level_count = MIPS, .levels = planes,
+        .array_layers = cube ? 0u : layers, .cube = cube,
+        .sampler = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .maxLod = 1.f},
+    };
+    uint8_t storage[2][TEXEL] = {{0}, {255, 0, 0, 255}};
+    const uint8_t disjoint[TEXEL] = {0};
+    uint8_t target_bytes[sizeof storage] = {0};
+    float result[2] = {0};
+    const struct dm_m4_draw_storage_image first = {
+        .format = texture.format, .width = 2, .height = 1, .pixels = {storage, sizeof storage, 0},
+    };
+    struct dm_m4_draw_storage_image second = {
+        .format = texture.format, .width = 1, .height = 1, .pixels = {storage[1], sizeof storage[1], 0},
+    };
+    struct dm_m4_draw_storage_image target = first;
+    target.pixels.data = target.writeback = target_bytes;
+    struct dm_m4_draw_binding input[] = {
+        {.texture = &texture}, {.image = &first}, {.image = &second}, {.image = &target},
+        {.buffer = {center, sizeof result}, .writeback = center},
+    };
+    const struct dm_m4_compute_info info = {.cs = {shader, input}, .groups = {1, 1, 1}};
+
+    // Center of the last layer/face's mip 1 is exactly past the footprint
+    // computed with layer zero's tight pitch, but lies in its own second row.
+    VkResult r = dm_m4_compute_submit(draw, &info, step);
+    if (r != VK_ERROR_FEATURE_NOT_PRESENT || !*step ||
+        strcmp(*step, "overlapping compute sampled image and writable buffer") ||
+        memcmp(center, color, sizeof color) || memcmp(target_bytes, disjoint, sizeof disjoint)) {
+        *step = "reject later sampled layer and mip overlapping writable SSBO";
+        return VK_ERROR_UNKNOWN;
+    }
+    input[4] = (struct dm_m4_draw_binding){.buffer = {result, sizeof result}, .writeback = result};
+    target.pixels.data = target.writeback = center;
+    r = dm_m4_compute_submit(draw, &info, step);
+    if (r != VK_ERROR_FEATURE_NOT_PRESENT || !*step ||
+        strcmp(*step, "overlapping compute sampled and writable image planes") || result[0] != 0.f || result[1] != 0.f) {
+        *step = "reject later sampled layer and mip overlapping writable image";
+        return VK_ERROR_UNKNOWN;
+    }
+
+    // The writable plane begins at the later plane's exclusive end, even
+    // though using mip 1's now wider layer-zero pitch would report an overlap.
+    planes[1].row_pitch = 40;
+    target.pixels.data = target.writeback = backing[last] + END_WORD;
+    r = dm_m4_compute_submit(draw, &info, step);
+    if (r != VK_SUCCESS) return r;
+    if (memcmp(target.pixels.data, color, sizeof color) || result[0] != 1.f || result[1] != 1.f) {
+        *step = "accept disjoint sampled and writable planes and overlapping read-only storage planes";
+        return VK_ERROR_UNKNOWN;
+    }
+    if (cube) return VK_SUCCESS; // Storage dedup is independent of the sampled view shape.
+
+    // A and B were both read-only. The third descriptor matches A exactly
+    // but must not upgrade it to writable while B's incompatible view overlaps.
+    target = first;
+    target.writeback = storage;
+    result[0] = result[1] = 0.f;
+    r = dm_m4_compute_submit(draw, &info, step);
+    if (r != VK_ERROR_FEATURE_NOT_PRESENT || !*step || strcmp(*step, "overlapping compute storage image planes") ||
+        memcmp(storage[0], disjoint, sizeof disjoint) || result[0] != 0.f || result[1] != 0.f) {
+        *step = "reject upgrade of a matching storage image while another overlapping view is live";
+        return VK_ERROR_UNKNOWN;
+    }
+    second.pixels.data = disjoint;
+    r = dm_m4_compute_submit(draw, &info, step);
+    if (r != VK_SUCCESS) return r;
+    if (memcmp(storage[0], color, sizeof color) || result[0] != 1.f || result[1] != 0.f) {
+        *step = "share exact read-only and writable storage views when other views are disjoint";
+        return VK_ERROR_UNKNOWN;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult compute_alias_smoke(const struct dm_m4_device *device,
+                                   const struct dm_m4_draw_requirements *requirements, unsigned cube, const char **step)
+{
+    // Sample mip 1 of array layer 1 or the -Z cube face. Load storage images
+    // A(1,0) and B(0,0) into the SSBO; store the sample to C(0,0). The read
+    // through A never races the write through an exact alias of A.
+#define OP(words, opcode) (((words) << 16u) | (opcode))
+    const uint32_t code[] = {
+    0x07230203, 0x00010000, 0, 44, 0,
+    OP(2, 17), 1, OP(3, 14), 0, 1,
+    OP(5, 15), 5, 31, 0x6e69616d, 0, OP(6, 16), 31, 17, 1, 1, 1,
+    OP(4, 71), 21, 34, 0, OP(4, 71), 21, 33, 0, // Combined sampler
+    OP(4, 71), 24, 34, 0, OP(4, 71), 24, 33, 1, OP(3, 71), 24, 24, // Read-only A
+    OP(4, 71), 25, 34, 0, OP(4, 71), 25, 33, 2, OP(3, 71), 25, 24, // Read-only B
+    OP(4, 71), 26, 34, 0, OP(4, 71), 26, 33, 3, OP(3, 71), 26, 25, // Write-only C
+    OP(4, 71), 30, 34, 0, OP(4, 71), 30, 33, 4, // SSBO
+    OP(3, 71), 27, 3, OP(5, 72), 27, 0, 35, 0,
+    OP(2, 19), 1, OP(3, 33), 2, 1, OP(3, 22), 3, 32,
+    OP(4, 23), 4, 3, 2, OP(4, 23), 5, 3, 3, OP(4, 23), 6, 3, 4,
+    OP(4, 21), 7, 32, 1, OP(4, 23), 8, 7, 2,
+    OP(4, 43), 7, 9, 0, OP(4, 43), 7, 10, 1,
+    OP(5, 44), 8, 11, 9, 9, OP(5, 44), 8, 12, 10, 9,
+    OP(4, 43), 3, 13, cube ? 0u : 0x3f000000u,
+    OP(4, 43), 3, 14, 0x3f800000u, OP(4, 43), 3, 15, cube ? 0xbf800000u : 0x3f800000u,
+    OP(6, 44), 5, 16, 13, 13, 15, // vec3(0, 0, -1) or vec3(.5, .5, 1)
+    OP(9, 25), 18, 3, cube ? 3u : 1u, 0, !cube, 0, 1, 0,
+    OP(3, 27), 19, 18, OP(4, 32), 20, 0, 19,
+    OP(9, 25), 22, 3, 1, 0, 0, 0, 2, 4, // 2D rgba8 storage
+    OP(4, 32), 23, 0, 22,
+    OP(3, 30), 27, 4, OP(4, 32), 28, 2, 27, OP(4, 32), 29, 2, 4,
+    OP(4, 59), 20, 21, 0, OP(4, 59), 23, 24, 0, OP(4, 59), 23, 25, 0,
+    OP(4, 59), 23, 26, 0, OP(4, 59), 28, 30, 2,
+    OP(5, 54), 1, 31, 0, 2, OP(2, 248), 32,
+    OP(4, 61), 19, 33, 21, OP(7, 88), 6, 34, 33, 16, 2, 14,
+    OP(4, 61), 22, 35, 24, OP(5, 98), 6, 36, 35, 12,
+    OP(4, 61), 22, 37, 25, OP(5, 98), 6, 38, 37, 11,
+    OP(4, 61), 22, 39, 26, OP(4, 99), 39, 11, 34,
+    OP(5, 81), 3, 40, 36, 0, OP(5, 81), 3, 41, 38, 0,
+    OP(5, 80), 4, 42, 40, 41, OP(5, 65), 29, 43, 30, 9, OP(3, 62), 43, 42,
+    OP(1, 253), OP(1, 56),
+    };
+#undef OP
+    const struct dm_m4_shader_binding recipe[] = {
+        {.binding = 0, .count = 1, .descriptor_type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .source = DM_M4_SHADER_TEXTURE, .image = {.type = cube ? 5u : 259u, .tbx = -1}},
+        {.binding = 1, .count = 1, .descriptor_type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .source = DM_M4_SHADER_IMAGE, .image = {.type = 3, .format = VK_FORMAT_R8G8B8A8_UNORM, .tbx = -1}},
+        {.binding = 2, .count = 1, .descriptor_type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .source = DM_M4_SHADER_IMAGE, .image = {.type = 3, .format = VK_FORMAT_R8G8B8A8_UNORM, .tbx = -1}},
+        {.binding = 3, .count = 1, .descriptor_type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .source = DM_M4_SHADER_IMAGE, .image = {.type = 3, .format = VK_FORMAT_R8G8B8A8_UNORM, .flags = 4, .tbx = -1}},
+        {.binding = 4, .count = 1, .descriptor_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .source = DM_M4_SHADER_SBUF, .sbuf = {.flags = 1}},
+    };
+    enum { COUNT = sizeof recipe / sizeof *recipe };
+    static const uint32_t caps[] = {1};
+    struct dm_m4_shader cs = {.stage = VK_SHADER_STAGE_COMPUTE_BIT, .bindings = recipe, .binding_count = COUNT,
+                              .local = {1, 1, 1}, .capabilities = caps, .capability_count = 1};
+    const VkDevice vk = device->device;
+    PFN_vkCreateShaderModule make_shader = (PFN_vkCreateShaderModule)device->get_device_proc(vk, "vkCreateShaderModule");
+    PFN_vkCreateDescriptorSetLayout make_set = (PFN_vkCreateDescriptorSetLayout)
+        device->get_device_proc(vk, "vkCreateDescriptorSetLayout");
+    *step = "load compute alias smoke dispatch";
+    if (!make_shader || !make_set) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkShaderModuleCreateInfo module = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .pCode = code, .codeSize = sizeof code,
+    };
+    *step = "create compute alias smoke shader";
+    VkResult r = make_shader(vk, &module, NULL, &cs.module);
+    if (r != VK_SUCCESS) return r;
+    VkDescriptorSetLayoutBinding bindings[COUNT];
+    for (uint32_t i = 0; i < COUNT; ++i)
+        bindings[i] = (VkDescriptorSetLayoutBinding){recipe[i].binding, recipe[i].descriptor_type, 1, cs.stage, NULL};
+    const VkDescriptorSetLayoutCreateInfo set = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = COUNT, .pBindings = bindings,
+    };
+    *step = "create compute alias smoke set";
+    r = make_set(vk, &set, NULL, &cs.set_layout);
+    struct dm_m4_draw *draw = NULL;
+    if (r == VK_SUCCESS) r = dm_m4_draw_create(&draw, device, requirements, step);
+    if (r == VK_SUCCESS) r = compute_alias_cases(draw, &cs, cube, step);
+    dm_m4_draw_destroy(draw);
+    cs.bindings = NULL;
+    dm_m4_shader_destroy(device, &cs);
+    return r;
+}
+
 // Two invocations copy an RGBA texel into the target and test texel-buffer/SSBO writes.
 // A volume uses id.x as its z coordinate: the second write must land in slice one.
 static VkResult compute_pixels_smoke(const struct dm_m4_device *device,
@@ -172,5 +347,7 @@ static VkResult compute_pixels_smoke(const struct dm_m4_device *device,
     cs.bindings = NULL;
     cs.numeric_code = NULL; // This fixture borrows its SPIR-V words.
     dm_m4_shader_destroy(device, &cs);
+    if (r == VK_SUCCESS && !volume) r = compute_alias_smoke(device, requirements, 0, step);
+    if (r == VK_SUCCESS && !volume) r = compute_alias_smoke(device, requirements, 1, step);
     return r;
 }

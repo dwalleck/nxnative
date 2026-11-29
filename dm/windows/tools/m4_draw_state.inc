@@ -13,10 +13,10 @@ enum {
     DRAW_OP_RASTERIZER_DISCARD, DRAW_OP_CONSERVATIVE_RASTER,
     DRAW_OP_IMAGES, DRAW_OP_COMPUTE_PUSH, DRAW_OP_LINE_WIDTH, DRAW_OP_POINT_SIZE, DRAW_OP_DEPTH_BOUNDS, DRAW_OP_GEOMETRY_MODE,
     DRAW_OP_RATE_PALETTE, DRAW_OP_RATE_IMAGE, DRAW_OP_RATE_PALETTE_MODE,
-    DRAW_OP_PRIMITIVE_RESTART,
+    DRAW_OP_PRIMITIVE_RESTART, DRAW_OP_TEXTURE_SINGLE,
 };
 static_assert(sizeof(((struct headless_program *)0)->keys) == DM_M4_DRAW_STAGES * 8, "program and replay stage count");
-static_assert(DRAW_OP_PRIMITIVE_RESTART < 0x60 && DM_M4_DRAW_TEXTURES <= 128 && DM_M4_DRAW_IMAGES <= 32,
+static_assert(DRAW_OP_TEXTURE_SINGLE < 0x60 && DM_M4_DRAW_TEXTURES <= 128 && DM_M4_DRAW_IMAGES <= 32,
               "packed state opcode fields");
 static_assert(sizeof(struct dm_m4_draw_viewport) == 16 && sizeof(struct dm_m4_draw_scissor) == 16 &&
               sizeof(struct dm_m4_draw_depth_range) == 8, "SDK rectangle strides");
@@ -88,10 +88,8 @@ void nvn_command_set_render_targets(struct command_buffer *c, int count,
     if ((unsigned)count > DM_M4_DRAW_TARGETS) dm_fail("%s: invalid color count %d", name, count);
     if (colors) draw_guest_span(colors, (size_t)count * sizeof(*colors), name);
     if (views) draw_guest_span(views, (size_t)count * sizeof(*views), name);
-    unsigned used = depth ? 1u << DM_M4_DRAW_TARGETS : 0;
-    for (int i = 0; colors && i < count; ++i) if (colors[i]) used |= 1u << i;
-    uint8_t *dst = draw_record(c, DRAW_OP_TARGETS, (unsigned)count | (used << 4),
-                               draw_popcount(used) * sizeof(struct dm_m4_draw_texture));
+    struct dm_m4_draw_texture attachments[DM_M4_DRAW_TARGETS + 1];
+    unsigned used = 0, stored = 0;
     for (int i = 0; i <= count; ++i) {
         const struct headless_texture *t = i == count ? depth : colors ? colors[i] : NULL;
         if (!t) continue;
@@ -99,13 +97,18 @@ void nvn_command_set_render_targets(struct command_buffer *c, int count,
         draw_guest_span(t, sizeof(*t), name);
         if (t->magic != HEADLESS_TEXTURE) dm_fail("%s: invalid texture", name);
         draw_guest_span(v, v ? sizeof(*v) : 0, name);
-        struct dm_m4_draw_texture snap = draw_texture_snapshot(t, v);
-        if (!draw_view_fits(&snap, &t->layout)) dm_fail("%s: invalid attachment subresource", name);
-        pool_check(t->pool, 0);
-        if (t->pool->device != c->device) dm_fail("%s: attachment belongs to another device", name);
-        memcpy(dst, &snap, sizeof(snap));
-        dst += sizeof(snap);
+        struct dm_m4_draw_texture *snap = &attachments[stored++];
+        *snap = draw_texture_snapshot(t, v);
+        if (!draw_view_fits(snap, &t->layout)) dm_fail("%s: invalid attachment subresource", name);
+        const struct pool *pool = snap->pool;
+        pool_check(pool, 0);
+        if (pool->device != c->device) dm_fail("%s: attachment belongs to another device", name);
+        used |= 1u << (i == count ? DM_M4_DRAW_TARGETS : i);
     }
+    // Reserving command memory can overwrite guest inputs or call back into the guest.
+    size_t bytes = stored * sizeof(attachments[0]);
+    uint8_t *dst = draw_record(c, DRAW_OP_TARGETS, (unsigned)count | (used << 4), bytes);
+    if (bytes) memcpy(dst, attachments, bytes);
 }
 
 void nvn_command_rate_palette(struct command_buffer *c, int table, int count, const uint32_t *entries) {
@@ -223,6 +226,9 @@ void nvn_command_bind_vertex_streams(struct command_buffer *c, int count, const 
 // Store ordinary ranges in 12 bytes and aligned uniform ranges in 8 bytes.
 // Fall back to a full NVNbufferRange for valid ranges larger than UINT32_MAX.
 enum { DRAW_BUFFER_COMPACT, DRAW_BUFFER_FULL, DRAW_BUFFER_ALIGNED_UNIFORM };
+enum { DRAW_VERTEX_UNBIND_LIMIT = 32 };
+static_assert(DM_M4_DRAW_UBOS <= DM_M4_DRAW_STREAMS && DM_M4_DRAW_SSBOS <= DM_M4_DRAW_STREAMS,
+              "buffer range snapshot capacity");
 static size_t draw_buffer_stride(unsigned mode) {
     return mode == DRAW_BUFFER_COMPACT ? 12 : mode == DRAW_BUFFER_ALIGNED_UNIFORM ? 8 : sizeof(NVNbufferRange);
 }
@@ -233,17 +239,31 @@ static int draw_buffer_range_valid(NVNbufferRange range) {
 static void draw_record_buffers(struct command_buffer *c, unsigned op, unsigned stage, unsigned first,
                                 unsigned count, unsigned limit, const NVNbufferRange *ranges, int guest, const char *name) {
     draw_require_recording(c);
-    if (stage >= DM_M4_DRAW_STAGES || !draw_range_fits(first, count, limit))
+    unsigned slot_limit = op == DRAW_OP_VERTEX ? DRAW_VERTEX_UNBIND_LIMIT : limit;
+    if (stage >= DM_M4_DRAW_STAGES || !draw_range_fits(first, count, slot_limit))
         dm_fail("%s: invalid stage %u or slot range %u + %u", name, stage, first, count);
     if (guest) draw_guest_span(ranges, count * sizeof(*ranges), name);
+    if (!draw_range_fits(first, count, limit)) {
+        // Guests can clear all 32 slots, although only the first 16 can bind a stream.
+        unsigned prefix = first < limit ? limit - first : 0;
+        for (unsigned i = prefix; i < count; ++i) {
+            NVNbufferRange range = ranges[i];
+            if (range.address || range.size)
+                dm_fail("%s: non-null range at unsupported vertex slot %u", name, first + i);
+        }
+        count = prefix;
+    }
     if (!count) return;
+    NVNbufferRange snapshot[DM_M4_DRAW_STREAMS];
     int full = 0, aligned = op == DRAW_OP_UNIFORM;
     for (unsigned i = 0; i < count; ++i) {
         NVNbufferRange range = ranges[i];
         if (!draw_buffer_range_valid(range)) dm_fail("%s: invalid buffer range at slot %u", name, first + i);
         full |= range.size > UINT32_MAX;
         aligned &= !(range.address & 0xffu) && !(range.address >> 48) && range.size < (1u << 24);
+        if (guest) snapshot[i] = range;
     }
+    if (guest) ranges = snapshot;
     unsigned mode = full ? DRAW_BUFFER_FULL : aligned ? DRAW_BUFFER_ALIGNED_UNIFORM : DRAW_BUFFER_COMPACT;
     size_t stride = draw_buffer_stride(mode);
     uint8_t *dst = draw_record(c, op, draw_slot_args(first, count, stage, mode), count * stride);
@@ -303,9 +323,18 @@ static void draw_record_handles(struct command_buffer *c, unsigned op, unsigned 
         memcpy(dst + i * sizeof(word), &word, sizeof(word));
     }
 }
+// Match the reference command ABI: guests patch the low handle word at record + 16.
+struct draw_texture_bind { uint32_t stage, slot; NVNtextureHandle handle; };
+static_assert(sizeof(struct draw_texture_bind) == 16 &&
+              sizeof(struct command_header) + offsetof(struct draw_texture_bind, handle) == 16,
+              "single texture bind patch offset");
+
 void nvn_command_bind_texture(struct command_buffer *c, NVNshaderStage stage, int slot, NVNtextureHandle handle) {
-    draw_record_handles(c, DRAW_OP_TEXTURES, (unsigned)stage, (unsigned)slot, 1, &handle, 0,
-                        "nvnCommandBufferBindTexture");
+    draw_require_recording(c);
+    const struct draw_texture_bind r = {(unsigned)stage, (unsigned)slot, handle};
+    if (r.stage >= DM_M4_DRAW_STAGES || r.slot >= DM_M4_DRAW_TEXTURES)
+        dm_fail("nvnCommandBufferBindTexture: invalid stage %u or slot range %u + 1", r.stage, r.slot);
+    memcpy(draw_record(c, DRAW_OP_TEXTURE_SINGLE, 0, sizeof(r)), &r, sizeof(r));
 }
 void nvn_command_bind_textures(struct command_buffer *c, NVNshaderStage stage, int first, int count,
                                const NVNtextureHandle *handles) {
@@ -504,7 +533,7 @@ void nvn_command_set_geometry_mode(struct command_buffer *c, int mode) {
 }
 void nvn_command_rasterizer_discard(struct command_buffer *c, uint32_t enable) {
     draw_require_recording(c);
-    draw_record(c, DRAW_OP_RASTERIZER_DISCARD, enable != 0, 0);
+    draw_record(c, DRAW_OP_RASTERIZER_DISCARD, (NVNboolean)enable != 0, 0);
 }
 void nvn_command_conservative_raster(struct command_buffer *c, NVNboolean enable) {
     draw_require_recording(c);
@@ -644,7 +673,7 @@ static void draw_replay_rects(struct dm_m4_draw_state *s, struct command_header 
 static int draw_reduce(const struct headless_queue *q, struct dm_m4_draw_state **state,
                        struct command_header h, const uint8_t *src) {
     unsigned op = h.op & 0xff, args = h.op >> 8;
-    if (op < DRAW_OP_TARGETS || op > DRAW_OP_PRIMITIVE_RESTART) return 0;
+    if (op < DRAW_OP_TARGETS || op > DRAW_OP_TEXTURE_SINGLE) return 0;
     if (!*state) *state = draw_queue_state(q);
     struct dm_m4_draw_state *s = *state;
     unsigned first = args & 0x7f, count = (args >> 7) & 0xff, stage = (args >> 15) & 7, mode = (args >> 18) & 3;
@@ -703,6 +732,15 @@ static int draw_reduce(const struct headless_queue *q, struct dm_m4_draw_state *
     case DRAW_OP_VERTEX: case DRAW_OP_UNIFORM: case DRAW_OP_STORAGE:
         draw_replay_buffers(s, h, src, op, stage, first, count, mode);
         break;
+    case DRAW_OP_TEXTURE_SINGLE: {
+        struct draw_texture_bind r;
+        draw_check_record(h, !args, sizeof(r));
+        memcpy(&r, src, sizeof(r));
+        if (r.stage >= DM_M4_DRAW_STAGES || r.slot >= DM_M4_DRAW_TEXTURES)
+            dm_fail("nvnQueueSubmitCommands: invalid recorded texture binding");
+        s->textures[r.stage][r.slot] = (uint32_t)r.handle;
+        break;
+    }
     case DRAW_OP_TEXTURES:
         draw_check_record(h, count && mode <= 1 && draw_range_fits(first, count, DM_M4_DRAW_TEXTURES) &&
             args == draw_slot_args(first, count, stage, mode), mode ? sizeof(void *) : count * sizeof(s->textures[0][0]));

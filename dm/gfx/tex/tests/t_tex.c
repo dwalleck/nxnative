@@ -80,8 +80,21 @@ static void differential(const nvn_texdesc *d, unsigned level, unsigned layer) {
     plane[(rows - 1) * pitch + rb - 1] ^= 2;
     expected[base + nvn_bl_offset(0, 0, z, lb, rows, th, td, nvn_gob_order(d))] ^= 1;
     expected[base + nvn_bl_offset(rb - 1, rows - 1, z, lb, rows, th, td, nvn_gob_order(d))] ^= 2;
-    CHECK(!nvn_swizzle_changed(d, level, layer, z, 1, plane, pitch, storage) && !memcmp(storage, expected, nst),
+    CHECK(!nvn_swizzle_changed(d, level, layer, z, 1, plane, pitch, storage, NULL) && !memcmp(storage, expected, nst),
           "D changed write differs target %d format %#x mip %u layer %u slice %u", d->target, d->format, level, layer, z);
+    // Give the snapshot the first new byte and guest the last, independently.
+    // Both must reflect the output, without changing padding or adjacent slices.
+    uint8_t *snapshot = malloc(nst);
+    memcpy(snapshot, storage, nst);
+    const size_t last = (rows - 1) * pitch + rb - 1;
+    const size_t first_at = base + nvn_bl_offset(0, 0, z, lb, rows, th, td, nvn_gob_order(d));
+    const size_t last_at = base + nvn_bl_offset(rb - 1, rows - 1, z, lb, rows, th, td, nvn_gob_order(d));
+    plane[0] ^= 4; snapshot[first_at] = expected[first_at] = plane[0];
+    plane[last] ^= 4; storage[last_at] = expected[last_at] = plane[last];
+    CHECK(!nvn_swizzle_changed(d, level, layer, z, 1, plane, pitch, storage, snapshot + base) &&
+          !memcmp(storage, expected, nst) && !memcmp(snapshot, expected, nst),
+          "D mirrored write differs target %d format %#x mip %u layer %u slice %u", d->target, d->format, level, layer, z);
+    free(snapshot);
     free(storage); free(expected); free(linear); free(out);
 }
 

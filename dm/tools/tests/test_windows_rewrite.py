@@ -651,8 +651,12 @@ class WindowsHost(unittest.TestCase):
             'nvnTextureBuilderSetDevice', 'nvnTextureBuilderSetFormat', 'nvnTextureBuilderSetSize2D',
             'nvnTextureBuilderSetLevels', 'nvnTextureBuilderSetStorage', 'nvnTextureInitialize',
             'nvnTextureViewSetDefaults', 'nvnTextureViewSetLevels',
+            'nvnTextureBuilderSetSwizzle', 'nvnCommandBufferSetRenderTargets',
+            'nvnCommandBufferBindVertexBuffer', 'nvnCommandBufferBindVertexBuffers',
+            'nvnCommandBufferSetRasterizerDiscard', 'nvnCommandBufferClearDepthStencil',
+            'nvnCommandBufferBindTextures',
         )
-        raw = import_fixture(words, names, 0x2890)
+        raw = import_fixture(words, names, 0x29b8)
         for slot, stage in ((0x1500, 1), (0x1600, 5)):
             struct.pack_into('<II', raw, slot, 0x98761234, 0xc9)
             struct.pack_into('<I', raw, slot + 0x30, 0x48)
@@ -678,12 +682,15 @@ class WindowsHost(unittest.TestCase):
                 None,  # The list is unmapped at record time, then used by both submissions.
                 'nvnQueueSubmitCommands: deferred texture handles: invalid guest input span',  # truncated on second submit
                 'nvnQueueSubmitCommands: deferred texture handles: invalid guest input span',  # null on first submit
-                None,  # Palette and texture view are captured by value before caller reuse.
+                None,  # Rate-image swizzle and an aliased render-target array are snapshotted.
                 'nvnCommandBufferShadingRateImagePalette: invalid table 16 or entry count 2',
                 'nvnCommandBufferShadingRateImagePalette: invalid table 15 or entry count 17',
                 'nvnCommandBufferShadingRateImagePalette: invalid guest input span',
                 'nvnCommandBufferShadingRateImagePalette: invalid entry 0 rate 12',
                 'nvnQueueSubmitCommands: invalid recorded shading rate',
+                None,  # Upper vertex unbinds, aliased straddle, NVNboolean ABI and patched zero handle.
+                'nvnCommandBufferBindVertexBuffers: non-null range at unsupported vertex slot 16',
+                'nvnCommandBufferBindVertexBuffer: invalid stage 0 or slot range 32 + 1',
             )):
                 with self.subTest(mode=mode):
                     struct.pack_into('<I', fixture, 0x1780, mode)

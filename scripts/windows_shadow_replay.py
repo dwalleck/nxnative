@@ -10,6 +10,10 @@ import sys
 import time
 
 FIXTURE = Path(__file__).resolve().parents[1] / 'dm/windows/tools/shadow_replay'
+sys.path.insert(0, str(FIXTURE.parent))
+from ticket_inputs import (REPLAY_OVERLAY, REPLAY_RECIPE, TICKET_FOUR_IDENTITY,  # noqa: E402
+                           TICKET_FOUR_SOURCE, pinned_bytes, read_ticket_four)
+from ticket_reduce import reduce  # noqa: E402
 
 
 def sha(path):
@@ -24,7 +28,7 @@ def check(ok, msg):
 
 def sources(manifest, directory):
     files = {}
-    for line in manifest.read_text('utf-8').splitlines():
+    for line in manifest.decode('utf-8').splitlines():
         expected, key = line.split('  ', 1)
         path = (directory / key).resolve()
         check(key.startswith('dm/') and path.is_relative_to(directory) and key not in files, f'invalid source path: {key}')
@@ -40,10 +44,10 @@ def run(args, cwd, log, timeout, env=None):
         raise ValueError(f'{args[0]} exited {proc.returncode}; {log}\n{log.read_text(errors="replace")[-2000:]}')
 
 
-def prepare(cache, tree, mode, build, codec_hash):
+def prepare(cache, tree, mode, recipe, codec_hash):
     manifest = ''.join(f'{digest}  {key}\n' for key, (digest, _) in sorted(tree.items())).encode()
     inputs = {'version': 1, 'mode': mode, 'source_sha256': hashlib.sha256(manifest).hexdigest(),
-              'build_cmd': sha(build), 'fixture': {p.name: sha(p) for p in FIXTURE.iterdir() if p.is_file()}}
+              'build_cmd': REPLAY_RECIPE, 'fixture': {p.name: sha(p) for p in FIXTURE.iterdir() if p.is_file()}}
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     work = cache / key
     bin_dir = work / 'fixture'
@@ -65,7 +69,7 @@ def prepare(cache, tree, mode, build, codec_hash):
         shutil.copyfile(src, dst)
     (stage / 'new').mkdir()
     (stage / 'source.sha256').write_bytes(manifest)
-    shutil.copyfile(build, stage / 'build.cmd')
+    (stage / 'build.cmd').write_bytes(recipe)
     run(['cmd.exe', '/d', '/c', 'build.cmd'], stage, stage / 'host-build.log', 240)
     run(['cmd.exe', '/d', '/c', 'call', str(FIXTURE / 'build.cmd'), str(stage), mode, str(stage / 'fixture')],
         stage, stage / 'fixture-build.log', 90)
@@ -76,13 +80,19 @@ def prepare(cache, tree, mode, build, codec_hash):
     return exe, pinned
 
 
-def check_observer(build, results, parent_id, expected_draws):
-    sys.path.insert(0, str(FIXTURE.parent))
-    from ticket_reduce import reduce
+def observer_provenance(build):
     provenance = build / 'provenance.json'
+    hint = f'--observer-build must come from windows_texture_trace.py build on archived TicketFour: {build}'
+    check(provenance.is_file(), hint)
     pin = json.loads(provenance.read_bytes())
-    check(pin['mode'] == 'diagnostic-only' and pin['parent_identity_sha256'] == parent_id,
-          'observer must come from the replay parent')
+    check(pin.get('mode') == 'diagnostic-only' and pin.get('parent_identity_sha256') == TICKET_FOUR_IDENTITY
+          and pin.get('parent_source_sha256') == TICKET_FOUR_SOURCE, hint)
+    check('observer_artifacts' in pin, f'{hint} (compile with --vcvars and --llvm-bin)')
+    return provenance
+
+
+def check_observer(provenance, results, expected_draws):
+    build = provenance.parent
     fixture = results / 'observer'
     run(['cmd.exe', '/d', '/c', 'call', str(FIXTURE / 'build.cmd'), str(build), 'parent', str(fixture), 'observer'],
         results, results / 'observer-build.log', 90)
@@ -111,22 +121,24 @@ def check_observer(build, results, parent_id, expected_draws):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('--root', required=True, type=Path, help='pinned forest campaign, including builds/TicketFour')
-    cli.add_argument('--overlay', required=True, type=Path, help='candidate source files listed by overlay.sha256')
+    cli.add_argument('--root', required=True, type=Path, help='archived forest-8h-01 campaign directory')
+    cli.add_argument('--overlay', required=True, type=Path, help='archived extension-4h-01/alias-next source overlay')
     cli.add_argument('--output', required=True, type=Path, help='external replay build cache and immutable per-invocation results')
     cli.add_argument('--observer-build', type=Path, help='also cross-check a ticket_observer.py build against the physical Vulkan copies')
     a = cli.parse_args()
     try:
-        check(os.name == 'nt', 'Windows ARM64 native compiler and Vulkan GPU required')
         root, overlay, output = (p.resolve() for p in (a.root, a.overlay, a.output))
         check(not output.is_relative_to(FIXTURE.parents[3]), 'replay outputs belong outside the repository')
         ticket = root / 'builds/TicketFour'
-        identity = json.loads((ticket / 'identity.json').read_bytes())
-        check(sha(ticket / 'source.sha256') == identity['source_pin'], 'Ticket source manifest changed')
-        parent = sources(ticket / 'source.sha256', ticket / 'src')
-        candidate = parent | sources(overlay / 'overlay.sha256', overlay)
-        check(candidate.keys() == parent.keys() and any(v[0] != parent[k][0] for k, v in candidate.items()),
-              'candidate must change the pinned renderer sources')
+        identity, manifest = read_ticket_four(ticket, '--root to the forest-8h-01 campaign directory')
+        delta = pinned_bytes(overlay / 'overlay.sha256', REPLAY_OVERLAY,
+                             '--overlay must point to the archived extension-4h-01/alias-next candidate')
+        recipe = pinned_bytes(ticket / 'build.cmd', REPLAY_RECIPE, 'restore the archived TicketFour build recipe')
+        check((root / 'route_lease.py').is_file(), f'--root must contain the archived route_lease.py: {root}')
+        observer = observer_provenance(a.observer_build.resolve()) if a.observer_build else None
+        check(os.name == 'nt', 'Windows ARM64 native compiler and Vulkan GPU required')
+        parent = sources(manifest, ticket / 'src')
+        candidate = parent | sources(delta, overlay)
         sys.path.insert(0, str(root))
         from route_lease import exclusive
         with exclusive(0):
@@ -137,7 +149,7 @@ def main():
             results.mkdir()
             report = {}
             for mode, tree in [('parent', parent), ('candidate', candidate)]:
-                exe, pin = prepare(output, tree, mode, ticket / 'build.cmd', identity['codec'])
+                exe, pin = prepare(output, tree, mode, recipe, identity['codec'])
                 log = results / (mode + '.log')
                 started = time.monotonic()
                 run([str(exe), mode], exe.parent, log, 120)
@@ -149,8 +161,8 @@ def main():
             controls, candidates = (report[mode] for mode in ('parent', 'candidate'))
             check(controls['adapter'] == candidates['adapter'] and [s.split(' depth_copies=')[0] for s in controls['draws']] ==
                   [s.split(' depth_copies=')[0] for s in candidates['draws']], 'adapter, output pixels or coverage differed')
-            if a.observer_build:
-                check_observer(a.observer_build.resolve(), results, sha(ticket / 'identity.json'), controls['draws'])
+            if observer:
+                check_observer(observer, results, controls['draws'])
             (results / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
             print(f'PASS offscreen replay, not a gameplay timing: {results}')
     except (OSError, ValueError, KeyError, StopIteration, RuntimeError, subprocess.SubprocessError) as error:

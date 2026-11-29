@@ -1,6 +1,7 @@
 """Ticket sidecar coverage and failure triage through the diagnostic interface."""
 
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[2] / 'windows' / 'tools'
+REPO = TOOLS.parents[2]
 sys.path.insert(0, str(TOOLS))
 from ticket_reduce import reduce  # noqa: E402
 
@@ -24,6 +26,70 @@ def seal(present, *rows, dropped=0, ambiguous=0):
     for c in payload:
         checksum = ((checksum ^ c) * 1099511628211) % 18446744073709551616
     return payload + f'P\t{present}\t{len(rows)}\t{dropped}\t{ambiguous}\t{checksum:016x}\n'.encode('ascii')
+
+
+class TicketFourInputs(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.output = self.root / 'out'
+
+    def cli(self, script, *args):
+        return subprocess.run([sys.executable, '-B', str(REPO / 'scripts' / script), *args],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_replay_rejects_the_integration_checkout_as_the_campaign_root(self):
+        result = self.cli('windows_shadow_replay.py', '--root', str(REPO),
+                          '--overlay', str(REPO), '--output', str(self.output))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('--root', result.stderr)
+        self.assertIn('archived forest-8h-01', result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_observer_rejects_a_self_pinned_non_archive_parent(self):
+        parent = self.root / 'TicketFour'
+        parent.mkdir()
+        identity = b'{"label": "TicketFour", "source_pin": "not the archived source"}'
+        (parent / 'identity.json').write_bytes(identity)
+        result = self.cli('windows_texture_trace.py', 'build', '--parent', str(parent),
+                          '--parent-identity', sha256(identity).hexdigest(), '--out', str(self.output))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--parent', result.stderr)
+        self.assertIn('archived forest-8h-01', result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.environ.get('DM_TICKET_ARCHIVE'), 'requires the archived forest-8h-01 campaign')
+    def test_replay_rejects_the_integration_checkout_as_the_candidate_overlay(self):
+        result = self.cli('windows_shadow_replay.py', '--root', os.environ['DM_TICKET_ARCHIVE'],
+                          '--overlay', str(REPO), '--output', str(self.output))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('--overlay', result.stderr)
+        self.assertIn('extension-4h-01/alias-next', result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.environ.get('DM_TICKET_ARCHIVE'), 'requires the archived forest-8h-01 campaign')
+    def test_replay_rejects_a_non_observer_checkout_before_running_vulkan(self):
+        root = Path(os.environ['DM_TICKET_ARCHIVE'])
+        result = self.cli('windows_shadow_replay.py', '--root', str(root),
+                          '--overlay', str(root / 'extension-4h-01' / 'alias-next'),
+                          '--output', str(self.output), '--observer-build', str(REPO))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('--observer-build', result.stderr)
+        self.assertIn('windows_texture_trace.py build', result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.environ.get('DM_TICKET_ARCHIVE'), 'requires the archived forest-8h-01 campaign')
+    def test_observer_stages_the_recorded_ticket_four_overlay(self):
+        parent = Path(os.environ['DM_TICKET_ARCHIVE']) / 'builds' / 'TicketFour'
+        result = self.cli('windows_texture_trace.py', 'build', '--parent', str(parent), '--parent-identity',
+                          'd4a97ebf9e118c3d98243d753b739a6974e67fec6866def599bc42b458c357eb',
+                          '--out', str(self.output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        provenance = json.loads((self.output / 'provenance.json').read_bytes())
+        # Sidecar identity from the archived retro-copy-observer provenance.
+        self.assertEqual(provenance['sidecar_identity'],
+                         '33397d1d4e9c00e5e9d7e3eba61ea66de48e69f6511e06129e4f85740744aa06')
 
 
 class TicketObserver(unittest.TestCase):

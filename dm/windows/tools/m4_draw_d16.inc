@@ -60,8 +60,8 @@ static void d16_free_buffer(struct dm_m4_draw *d, struct draw_d16_buffer *raw)
     *raw = (struct draw_d16_buffer){0};
 }
 
-// Optional resource failure disables the path for this context. Never retry
-// allocations on every draw, and never leave a proof pointing to freed bytes.
+// Retire an optional path only with no recorded commands referencing it.
+// Never leave a comparison proof pointing to freed bytes.
 static void d16_release(struct dm_m4_draw *d)
 {
     struct draw_d16 *s = &d->d16;
