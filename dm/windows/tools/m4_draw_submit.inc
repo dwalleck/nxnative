@@ -1431,6 +1431,14 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     if (r != VK_SUCCESS) return r;
     r = bindless_faults(d, total, step);
     if (r != VK_SUCCESS) return r;
+    // Resolve the query before publishing any staged guest writes. Keep the
+    // writeback order below, including when the query aliases an attachment.
+    uint64_t samples = 0;
+    if (info->samples_passed) {
+        r = d->GetQueryPoolResults(d->device->device, d->occlusion, 0, 1, sizeof(samples),
+                                  &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
+        if (r != VK_SUCCESS) return failure(step, "read fenced samples-passed query", r);
+    }
     if (out) {
         // Compare the fenced readback against the original inputs before publishing any CPU downloads.
         for (uint32_t i = 0; i < color_count; ++i) {
@@ -1444,13 +1452,7 @@ VkResult dm_m4_draw_submit(struct dm_m4_draw *d, const struct dm_m4_draw_info *i
     }
     r = gmem_download(d, &info->gmem, gmem_entries, step);
     if (r != VK_SUCCESS) return r;
-    if (info->samples_passed) {
-        uint64_t samples;
-        r = d->GetQueryPoolResults(d->device->device, d->occlusion, 0, 1, sizeof(samples),
-                                  &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
-        if (r != VK_SUCCESS) return failure(step, "read fenced samples-passed query", r);
-        *info->samples_passed += samples;
-    }
+    if (info->samples_passed) *info->samples_passed += samples;
     for (uint32_t i = 0; i < color_count; ++i)
         if (writes.colors & (1u << i)) download_target(d, &info->colors[i], &colors[i], VK_IMAGE_ASPECT_COLOR_BIT);
     size_t d16_copied = 0;
