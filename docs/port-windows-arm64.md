@@ -472,7 +472,7 @@ The sampled-image counters distinguish first allocations (`sample_image_allocate
 
 `sample_depth_alias_shared` counts bindings, not allocations: a second shadow texture registration selected the same active read-only image. The decoder, backing span, generation, layout, and Vulkan view must agree. Pending uploads then read the same source; an active image carried over from a prior draw must still match its saved bytes. An inactive image never qualifies by address alone. The descriptors retain their own samplers.
 
-`sample_reused_bytes` and `sample_compared_bytes` count the encoded bytes requested on each validation path (one side of a comparison, not measured memory traffic). Each resident sampled image needs one successful byte comparison before it can reuse that result. Windows write-watch tracks CPU stores to the guest reservation; overlapping checks retain each other's dirty-page evidence. A remap, a changed or uncertain GPU-writer generation, any dirty covering page, or an unavailable token forces a byte comparison. Spans smaller than one page always compare. Read-only Vulkan submissions do not invalidate the proof; shaders allowed to write imported guest memory do, even when their writes turn out to be elsewhere.
+`sample_reused_bytes` and `sample_compared_bytes` count the encoded bytes requested on each validation path (one side of a comparison, not measured memory traffic). Each resident sampled image needs one successful byte comparison before it can reuse that result. Windows write-watch tracks CPU stores to the guest reservation; overlapping checks retain each other's dirty-page evidence. A backing or protection change on any covering page, a changed or uncertain GPU-writer generation, a dirty covering page, or an unavailable token forces a byte comparison. VM changes solely to other pages leave the proof intact. Spans smaller than one page always compare. Read-only Vulkan submissions do not invalidate the proof; shaders allowed to write imported guest memory do, even when their writes turn out to be elsewhere.
 
 `diff` times the CPU search after the readback fence. For tightly packed single-plane targets of at least 4 MiB, it skips matching 64 KiB groups with NEON, then refines the two ends to the original 4 KiB copy boundaries. The last group may be short. Padded rows and depth formats with undefined X8 bits keep their texel-aware comparisons.
 
@@ -485,6 +485,8 @@ The sampled-image counters distinguish first allocations (`sample_image_allocate
 The phases do not cover the frame. Recording, uploads and driver time outside these calls are unmeasured, so compare a phase against the present interval, not against 100% of it.
 
 #### Repeat the Vulkan replay fixtures
+
+From the ARM64 build scratch directory after `build_host.cmd`, run [`build_texture_watch_smoke.cmd`](../dm/windows/tools/build_texture_watch_smoke.cmd) and `m2_texture_watch_smoke.exe` to check write-watch proofs with real Windows mappings. The smoke needs neither title data nor a Vulkan device.
 
 After `build_host.cmd`, in the ARM64 build scratch directory, set `DM_VK_SHADERS` to the offline library and run [the smoke](../dm/windows/tools/m4_shader_smoke.c):
 

@@ -7,8 +7,13 @@ static SRWLOCK texture_watch_lock = SRWLOCK_INIT;
 static struct {
     uintptr_t base;
     size_t size;
-    uint64_t seq, invalid_through, gpu_epoch;
+    uint64_t seq, global_invalid_through, gpu_epoch;
     uint64_t *page_seq, *block_max;
+    uint64_t *vm_page_seq;
+    struct texture_watch_vm_node {
+        uint64_t latest; // Any change within this node.
+        uint64_t full;   // A change covering this node, not pushed to its children.
+    } *vm_tree;
     size_t leaf;
     void **hits;
     size_t hit_capacity;
@@ -28,10 +33,63 @@ static void texture_watch_enable(uintptr_t base, size_t size) {
     ReleaseSRWLockExclusive(&texture_watch_lock);
 }
 
-// Called with the watcher locked, after a backing/protection change. A VM
-// operation may discard Windows' dirty state without generating a CPU store.
-static void texture_watch_invalidate(void) {
-    texture_watch.invalid_through = texture_watch.seq;
+// VM changes can discard native dirty flags without any CPU store. Keep a
+// separate history: unlike a dirty page, a remap invalidates the exact proof
+// and requires full validation of an intersecting texture.
+static void texture_watch_stamp_vm(size_t node, size_t begin, size_t end,
+                                   size_t first, size_t limit, uint64_t seq) {
+    struct texture_watch_vm_node *vm = &texture_watch.vm_tree[node];
+    vm->latest = seq;
+    if (first <= begin && end <= limit) {
+        vm->full = seq;
+    } else if (end - begin == WATCH_BLOCK_PAGES) {
+        const size_t from = first > begin ? first : begin;
+        const size_t to = limit < end ? limit : end;
+        for (size_t i = from; i < to; ++i) texture_watch.vm_page_seq[i] = seq;
+    } else {
+        const size_t mid = begin + (end - begin) / 2;
+        if (first < mid) texture_watch_stamp_vm(2 * node, begin, mid, first, limit, seq);
+        if (mid < limit) texture_watch_stamp_vm(2 * node + 1, mid, end, first, limit, seq);
+    }
+}
+
+static int texture_watch_vm_changed(size_t node, size_t begin, size_t end,
+                                    size_t first, size_t limit, uint64_t prior) {
+    const struct texture_watch_vm_node *vm = &texture_watch.vm_tree[node];
+    if (vm->latest < prior) return 0;
+    if (vm->full >= prior || (first <= begin && end <= limit)) return 1;
+    if (end - begin == WATCH_BLOCK_PAGES) {
+        const size_t from = first > begin ? first : begin;
+        const size_t to = limit < end ? limit : end;
+        for (size_t i = from; i < to; ++i)
+            if (texture_watch.vm_page_seq[i] >= prior) return 1;
+        return 0;
+    }
+    const size_t mid = begin + (end - begin) / 2;
+    return (first < mid && texture_watch_vm_changed(2 * node, begin, mid, first, limit, prior)) ||
+           (mid < limit && texture_watch_vm_changed(2 * node + 1, mid, end, first, limit, prior));
+}
+
+// Called with the watcher locked, after a backing/protection change. Decompose
+// the range into complete tree nodes plus at most two partial blocks. Both
+// updating and testing for overlap take O(log(blocks) + WATCH_BLOCK_PAGES),
+// without pushing full-node stamps down or clearing any history.
+static void texture_watch_invalidate(uintptr_t start, size_t len) {
+    if (!texture_watch.seq || !len) return; // No prior proof to invalidate.
+    if (start < texture_watch.base) {
+        const size_t outside = texture_watch.base - start;
+        if (len <= outside) return;
+        len -= outside;
+        start = texture_watch.base;
+    }
+    const size_t offset = start - texture_watch.base;
+    if (offset >= texture_watch.size) return;
+    if (len > texture_watch.size - offset) len = texture_watch.size - offset;
+    const size_t first = offset / DM_PAGE, limit = (offset + len - 1) / DM_PAGE + 1;
+    // A change after observation N can invalidate N, but not N+1. Do not
+    // consume sequence numbers (and baseline slots) for unrelated VM churn.
+    texture_watch_stamp_vm(1, 0, texture_watch.leaf * WATCH_BLOCK_PAGES,
+                           first, limit, texture_watch.seq);
 }
 
 static int texture_watch_prepare(size_t pages) {
@@ -41,8 +99,11 @@ static int texture_watch_prepare(size_t pages) {
         const size_t total = texture_watch.size / DM_PAGE;
         size_t leaf = 1;
         while (leaf * WATCH_BLOCK_PAGES < total) leaf *= 2;
-        // Demand-zero the history; only pages actually observed dirty need stamps.
-        uint64_t *seqs = VirtualAlloc(NULL, (total + 2 * leaf) * sizeof(*seqs),
+        // Demand-zero both histories. A large VM change stamps whole nodes;
+        // only dirty pages and the edges of VM changes need per-page entries.
+        const size_t stamps = 2 * total + 2 * leaf;
+        uint64_t *seqs = VirtualAlloc(NULL, stamps * sizeof(*seqs) +
+                                      2 * leaf * sizeof(*texture_watch.vm_tree),
                                       MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!seqs) {
             texture_watch.size = 0;
@@ -50,6 +111,8 @@ static int texture_watch_prepare(size_t pages) {
         }
         texture_watch.page_seq = seqs;
         texture_watch.block_max = seqs + total;
+        texture_watch.vm_page_seq = texture_watch.block_max + 2 * leaf;
+        texture_watch.vm_tree = (struct texture_watch_vm_node *)(seqs + stamps);
         texture_watch.leaf = leaf;
     }
     if (pages <= texture_watch.hit_capacity) return 1;
@@ -161,7 +224,7 @@ static uint64_t texture_watch_observe(const void *ptr, size_t len, uint64_t prio
 
     const uint64_t gpu_epoch = dm_texture_gpu_epoch();
     if (gpu_epoch != texture_watch.gpu_epoch) {
-        texture_watch_invalidate();
+        texture_watch.global_invalid_through = texture_watch.seq;
         texture_watch.gpu_epoch = gpu_epoch;
     }
     if (!gpu_epoch) goto done;
@@ -197,9 +260,12 @@ static uint64_t texture_watch_observe(const void *ptr, size_t len, uint64_t prio
     }
 
     const struct texture_baseline *old = &texture_watch.baselines[prior % WATCH_BASELINES];
-    if (prior > texture_watch.invalid_through && old->seq == prior &&
-        old->start == start && old->len == len) {
-        if (clean) *clean = !count && !texture_watch_dirty(first, end, prior);
+    if (prior > texture_watch.global_invalid_through && old->seq == prior &&
+        old->start == start && old->len == len && (!clean || !count) &&
+        (texture_watch.vm_tree[1].latest < prior ||
+         !texture_watch_vm_changed(1, 0, texture_watch.leaf * WATCH_BLOCK_PAGES,
+                                   first, end, prior))) {
+        if (clean) *clean = !texture_watch_dirty(first, end, prior);
         else texture_watch_dirty_bounds(first, end, offset, len, prior, dirty_first, dirty_end);
     }
     // An expired slot cannot prove a match. Keep distinct tokens even when
@@ -211,7 +277,7 @@ static uint64_t texture_watch_observe(const void *ptr, size_t len, uint64_t prio
 failed_reset:
     // A failed/uncertain reset may already have erased evidence needed by an
     // overlapping observer. No prior baseline can cross this observation.
-    texture_watch_invalidate();
+    texture_watch.global_invalid_through = texture_watch.seq;
 done:
     ReleaseSRWLockExclusive(&texture_watch_lock);
     return result;

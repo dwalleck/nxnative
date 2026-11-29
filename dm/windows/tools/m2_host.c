@@ -147,7 +147,7 @@ static void protect(void *address, size_t size, DWORD permission) {
     advance_access_generation(affects_heap);
     if (!VirtualProtect(address, size, permission, &old)) dm_fail("VirtualProtect: %lu", GetLastError());
     advance_access_generation(affects_heap);
-    texture_watch_invalidate();
+    texture_watch_invalidate((uintptr_t)address, size);
     ReleaseSRWLockExclusive(&texture_watch_lock);
     dm_guest_gpu_unmap_end();
 }
@@ -156,7 +156,7 @@ static void commit(uint64_t address, uint64_t size) {
     AcquireSRWLockExclusive(&texture_watch_lock);
     if (!VirtualAlloc((void *)(uintptr_t)address, size, MEM_COMMIT, PAGE_READWRITE))
         dm_fail("VirtualAlloc commit %#" PRIx64 " + %#" PRIx64 ": %lu", address, size, GetLastError());
-    texture_watch_invalidate();
+    texture_watch_invalidate((uintptr_t)address, size);
     ReleaseSRWLockExclusive(&texture_watch_lock);
     // Committing PAGE_READWRITE cannot revoke an existing positive access
     // proof. There are no cached failures; newly accessible pages are queried.
@@ -173,7 +173,7 @@ static void decommit(uint64_t address, uint64_t size) {
     if (!VirtualFree((void *)(uintptr_t)address, size, MEM_DECOMMIT))
         dm_fail("VirtualFree decommit %#" PRIx64 " + %#" PRIx64 ": %lu", address, size, GetLastError());
     advance_access_generation(affects_heap);
-    texture_watch_invalidate();
+    texture_watch_invalidate((uintptr_t)address, size);
     ReleaseSRWLockExclusive(&texture_watch_lock);
     dm_guest_gpu_unmap_end();
 }
