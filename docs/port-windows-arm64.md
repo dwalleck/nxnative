@@ -252,6 +252,70 @@ With no XInput pad, optionally run `set "DM_KEYBOARD=1"` in the same `cmd.exe` b
 
 For deliberate input without focusing the game window, set `DM_CTL` to a fresh, existing control file before launching. For example, in PowerShell: `$env:DM_CTL = 'C:\work\controls.txt'; [IO.File]::WriteAllText($env:DM_CTL, '')`. From any shell with access to the same file, append `Add-Content -LiteralPath 'C:\work\controls.txt' -Value 'A~0.25' -Encoding ascii`. Each complete line is one press: use the Switch button names, `+` for chords, `LUp` / `RRight` and similar for stick directions, and `~seconds` for a hold (default 0.15 s). Lines starting with `#` are ignored. Keep appending; do not replace or truncate the file during a run. This opt-in FullKey source takes precedence over XInput and the keyboard, even headless. The host logs the press and release returned by the guest's Npad reads. Apple `DM_CTL` diagnostic commands and `DM_KEYS` timed replay files are not supported on Windows.
 
+#### Reproduce the slot-03 forest HUD and 30 neutral intervals (N1X)
+
+This is the route used for `NeutralCause1795998233`, not the six-frame checkpoint below. Use the interactive Windows desktop on AC power. Leave the player **active** and Windows unlocked and awake; visible behind another application is not enough. Do not send input. The harness owns the controls, opens a fresh copy of the same save, and pins the rewrite, RomFS, shaders and reference images. It needs the **existing external campaign** on this laptop, including its `harness/`, `d16-clean-01` sibling, reference gallery, trace helper and original tool paths. A fresh checkout alone does not contain those inputs.
+
+PowerShell, from a fresh terminal:
+
+```powershell
+Set-Location "$HOME\nxnative-win-consolidation"   # consolidate/windows-arm64
+$work = "$HOME\arm64work\0400486024DEC000-work\nxnative-m2"
+$forest = "$work\overnight-forest-01\forest-8h-01"
+$py = "$HOME\arm64work\venv\Scripts\python.exe"
+$player = "$work\neutral-cache-cause\m2_host.exe" # archived 512 MiB diagnostic, not the rejected 4 GiB candidate
+$label = 'ForestNeutral-' + (Get-Date -Format yyyyMMdd-HHmmss)
+$leaf = "$forest\runs\$label\01-$label"
+& $py -B scripts/windows_forest_neutral.py $forest $player $label --preflight-only
+if ($LASTEXITCODE) { throw 'Session, player files, lease or run label unavailable; do not launch' }
+& $py -B -u scripts/windows_forest_neutral.py $forest $player $label --minutes 45
+$routeExit = $LASTEXITCODE
+```
+
+Use a new label for every attempt. This launches once with `DM_M4_PHASES=1`, requires a heavy-frame GPU D16 hit, takes the native route lease and does not retry. The 45-minute whole-run deadline includes time for a thread trace, player termination and reporting; loading has a 600-second no-progress deadline. The historical budget experiment used `--minutes 32` and expired after 25 neutral intervals.
+
+**Gates:** after the verified title, acknowledged file-select input, successful open of `save:/slot_03/progress.sav`, and first mesh, the load gate requires **seven consecutive accepted presents** matching the forest backdrop and red hearts. The load time ends at the **first** of those seven. The neutral gate then requires the **next 30 consecutive present intervals** with no input or skipped frames. Each archived scanout must pass the scene/heart and full-scene checks against the pinned references or its corresponding idle animation phase. A black frame, HUD onset alone, 30 log lines, or a deadline with partial captures is not a pass.
+
+**Read the result** (also works offline: set `$leaf` to an existing run directory). `status.json` is live progress, **not** the verdict. In `$leaf`, `result.json` is the verdict, `host.log` contains phase counters, `present.tsv` records presents, and `performance-frames\` holds the images.
+
+```powershell
+$r = Get-Content -Raw -LiteralPath "$leaf\result.json" | ConvertFrom-Json
+$r | Select-Object label, mode, stop_reason, hud_qualified, acquisition_complete, evidence_qualified, comparable, qualification_issues
+$r.interval_stats_s | Select-Object count, median, p95   # seconds
+if (-not ($r.evidence_qualified -and $r.hud_qualified -and $r.acquisition_complete -and
+          $r.scoped_player_exited -and $r.stop_reason -eq 'performance_window_captured' -and
+          $r.interval_stats_s.count -eq 30 -and @($r.qualification_issues).Count -eq 0)) {
+    throw "Not a qualified forest window: $($r.stop_reason) $($r.qualification_issues -join '; ')"
+}
+```
+
+A live pass also exits 0 (`$routeExit`); diagnostics deliberately have `comparable=false` even when `evidence_qualified=true`. Read `save_open_to_first_verified_hud_s` for loading and `interval_stats_s` for gameplay. A timing claim needs qualified opposite-order pairs, not one diagnostic. On failure inspect `last_milestone` and `qualification_issues`; a live deadline/stall records `route-stall.json` and, when obtained, `stall-cpu.txt`. Preserve the leaf; diagnose before another launch.
+
+**Build the format-enabled counter host instead of using the archived executable.** In an ARM64 Native Tools `cmd.exe` on the N1X (or initialize it with the `call` below):
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsarm64.bat"
+cd /d "%USERPROFILE%\nxnative-win-consolidation"
+set "W=%USERPROFILE%\arm64work\0400486024DEC000-work\nxnative-m2"
+set "DIAG=%W%\forest-neutral-%RANDOM%-%RANDOM%"
+"%USERPROFILE%\arm64work\venv\Scripts\python.exe" -B dm\windows\tools\forest_neutral\build.py ^
+  --pinned-build "%W%\overnight-forest-01\forest-8h-01\builds\Merge11fb-11291040" ^
+  --smoke-shaders "%W%\vk-shaders-layout2-var67" --work "%DIAG%"
+```
+
+The [builder](../dm/windows/tools/forest_neutral/build.py) requires a new external directory, verifies the base source/object pins, applies the counter overlay there and runs a Vulkan smoke. Only after a pass does it write `identity.json`. Use the printed directory's `m2_host.exe` as `$player` and its `identity.json` when reading the run. The default image and snapshot limits are both **512 MiB**. `--image-budget 4g` reproduces the **rejected diagnostic variant**, not a shipping setting; the snapshot limit stays at 512 MiB.
+
+**Read the diagnostic counters offline.** Use the identity and budget of the player that produced the run. The following reads the archived 512 MiB pass without modifying it or starting a player:
+
+```powershell
+$runs = "$forest\runs"
+$id = 'NeutralCause1795998233'
+& $py -B dm/windows/tools/forest_neutral/read_counters.py "$runs\$id\01-$id" `
+  --identity "$work\neutral-cache-cause\identity.json" --image-budget-mib 512
+```
+
+`host.log` has `[neutral-split]` preparation scopes and `[m4 phase]` stock counters. `neutral-cache.tsv` counts physical creations, reasons (some overlap), and live allocation high-water marks. Format-enabled builds also write `neutral-cache-formats.tsv`: compare guest and Vulkan **tight payloads** to measure format expansion, not guest payload to Vulkan allocation size. To inspect only the available format evidence from the rejected test, run the same reader with `NeutralBudget4G1796000328`, `--identity "$work\neutral-cache-4g\identity.json" --image-budget-mib 4096 --partial-formats`. Partial evidence never changes the verdict in `result.json`.
+
 #### Run the Windows forest checkpoint
 
 Use [`scripts/windows_checkpoint.py`](../scripts/windows_checkpoint.py) for the **copied-save** route. Start each diagnostic series by fetching the upstream branch into a new external pin directory. This is a fetch, not a pull. The default is `origin/main`; choose `--remote` and `--branch` if the authoritative branch is elsewhere.
@@ -300,16 +364,16 @@ To check the runner without game assets, run `python -m unittest dm.tools.tests.
 
 The question is whether **upstream integration alone** changes the Kokiri Forest result. Do not combine it with a new optimization. The [Windows game checkpoint](../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental) names the baseline executable, shader library, copied save, logs and timings.
 
-**Fresh terminal on the N1X: start here.** `WORK`, `OUT`, and `DM_*` are **not** machine settings. Earlier `set`/`$env:` commands only affected that shell and its children. To **resume the recorded series**, run this in PowerShell from the **integrated** checkout (`nxnative-win-integration`, branch `test/windows-arm64-f856c78d`); do not fetch again or use the title-screen shader library. The older `nxnative` checkout stays untouched as rollback evidence: it holds the `ea5ab250` baseline and its run. For another machine, substitute its external work directory, run and series.
+**Fresh terminal on the N1X: start here.** Use the `nxnative-win-consolidation` checkout on `consolidate/windows-arm64`. `WORK`, `OUT`, and `DM_*` are shell settings, not machine settings. Restore the forest inputs from the recorded manifest below; do not substitute the title-screen shader library. `nxnative-win-integration` was the earlier integration worktree. Leave it and the older `nxnative` baseline intact. The series and worktree creation commands below describe that historical integration test, not a prerequisite for running the consolidated player.
 
 This clone is a **fork** of `seedds/nxnative`. `origin` is the upstream project, for fetching series pins only; never push to it. The fork is `dwalleck/nxnative` on the `fork` remote, and the branch already tracks it:
 
 ```powershell
 git remote -v      # fork -> dwalleck/nxnative, origin -> seedds/nxnative
-git push fork test/windows-arm64-f856c78d
+git push fork consolidate/windows-arm64
 ```
 
-An upstream pull request compares `main...dwalleck:nxnative:test/windows-arm64-f856c78d`.
+An upstream pull request for the consolidated work compares `main...dwalleck:nxnative:consolidate/windows-arm64`.
 
 ```powershell
 $ErrorActionPreference = 'Stop'

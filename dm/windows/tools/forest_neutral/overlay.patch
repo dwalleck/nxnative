@@ -1,0 +1,954 @@
+diff --git a/dm/windows/tools/m3_services.c b/dm/windows/tools/m3_services.c
+--- a/dm/windows/tools/m3_services.c
++++ b/dm/windows/tools/m3_services.c
+@@ -4,6 +4,7 @@
+ #include "m4_display.h"
+ #include "m4_draw.h"
+ #include "m4_phase.h"
++#include "neutral.h"
+ #include "nvn2_info.h"
+ #include "../../host/account_users.h"
+ #include "../../gfx/nvn/include/nvn.h"
+@@ -827,6 +828,7 @@
+ struct descriptor_pool;
+ static void descriptor_tables_drop(const struct descriptor_pool *view, const struct pool *backing);
+ #include "m3_gmem_pools.inc"
++static uint64_t ledger_pool_serial;
+ 
+ static void pool_builder_check(const struct pool_builder *b, int write) {
+     if (!dm_guest_range(b, sizeof(*b), write)) dm_fail("NVN memory pool: invalid builder");
+@@ -885,7 +887,7 @@
+         ReleaseSRWLockExclusive(&pool_alias_lock);
+         return 0;
+     }
+-    *entry = (struct nvn_live_pool){*link, p, b->device, span, b->flags, span.host ? generation : 0};
++    *entry = (struct nvn_live_pool){*link, p, b->device, span, b->flags, span.host ? generation : 0, ++ledger_pool_serial};
+     *link = entry;
+     *p = (struct pool){.magic = HEADLESS_NVN_POOL, .flags = b->flags, .mem = span.host,
+         .size = span.size, .device = b->device};
+@@ -1449,7 +1451,8 @@
+     uint8_t swizzle[4], depth_stencil_mode;
+ };
+ static_assert(sizeof(struct texture_view) == 16, "texture view prefix");
+-struct texture_binding { struct headless_texture texture; struct texture_view view; };
++struct texture_binding { struct headless_texture texture; struct texture_view view; uint64_t observed_tex, observed_reg, observed_pool; };
++#include "ledger_lifetimes.inc"
+ static const uint8_t identity_swizzle[4] = {
+     NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_A,
+ };
+@@ -1636,10 +1639,12 @@
+         .depth_stencil_mode = b->depth_stencil_mode, .pool = b->pool, .offset = b->offset, .layout = l};
+     t->desc.gob_order = (uint16_t)((b->device->flags & 0x10000u) == 0);
+     memcpy(t->swizzle, b->swizzle, sizeof(t->swizzle));
++    ledger_texture_birth(t);
+     return 1;
+ }
+ void nvn_texture_fini(struct headless_texture *t) {
+     texture_check(t, 1);
++    ledger_texture_death(t);
+     *t = (struct headless_texture){0};
+ }
+ static void texture_view_check(const struct texture_view *v, int write) {
+@@ -1794,6 +1799,7 @@
+     **slot = (struct texture_binding){.texture = *texture};
+     if (view) (*slot)->view = *view;
+     t->generation = ++descriptor_generation;
++    ledger_texture_registered(*slot,texture,t->generation);
+     ReleaseSRWLockExclusive(&descriptor_lock);
+ }
+ void nvn_texture_register(const struct descriptor_pool *d, int id, const struct headless_texture *texture,
+@@ -3229,9 +3235,14 @@
+             *draws += (size_t)draw_replay_mesh(q, draw_state, h, bytes + at);
+             break;
+         case COMMAND_DISPATCH_COMPUTE:
+-        case COMMAND_DISPATCH_INDIRECT:
++        case COMMAND_DISPATCH_INDIRECT: {
++            neutral_compute(1);
++            const uint64_t start = m4_phase_ticks();
+             draw_replay_dispatch(q, draw_state, h, bytes + at + sizeof(h));
++            neutral_add(24, m4_phase_ticks() - start);
++            neutral_compute(0);
+             break;
++        }
+         default:
+             if (!draw_reduce(q, draw_state, h, bytes + at + sizeof(h)))
+                 dm_fail("nvnQueueSubmitCommands: unknown command opcode %#x", h.op);
+@@ -3421,6 +3432,7 @@
+     if (!queue_valid(q)) dm_fail("nvnQueueSubmitCommands: invalid queue");
+     if (count < 0 || (count && !dm_guest_range(handles, (size_t)count * sizeof(*handles), 0)))
+         dm_fail("nvnQueueSubmitCommands: invalid handle array");
++    neutral_submit();
+     struct pending_queue *pending = queue_pending(q);
+     struct dm_m4_draw_state *draw_state = NULL;
+     size_t copies = 0, draws = 0;
+diff --git a/dm/windows/tools/m3_gmem_pools.inc b/dm/windows/tools/m3_gmem_pools.inc
+--- a/dm/windows/tools/m3_gmem_pools.inc
++++ b/dm/windows/tools/m3_gmem_pools.inc
+@@ -7,6 +7,7 @@
+     struct dm_m4_gmem_span span;
+     uint32_t flags;
+     volatile LONG64 writable_generation;
++    uint64_t ledger_serial;
+ };
+ // Order by host backing so cold range checks can reuse forward VirtualQuery
+ // extents. Unmapped virtual pools are last and never reach those checks.
+diff --git a/dm/windows/tools/m4_display.c b/dm/windows/tools/m4_display.c
+--- a/dm/windows/tools/m4_display.c
++++ b/dm/windows/tools/m4_display.c
+@@ -7,6 +7,9 @@
+ #include "m4_display.h"
+ #include "m4_overlay.h"
+ #include "m4_replay_device.h"
++#include "neutral.h"
++
++uint64_t neutral_wsi_overlay_discard_ticks;
+ 
+ struct dm_display {
+     HANDLE thread, request, complete;
+@@ -49,7 +52,11 @@
+             if (d->overlay_frame) {
+                 d->result = dm_m4_window_present_observe(w, d->width, d->height, d->format, d->fill, d->source,
+                                                          observe_frame, d);
+-                if (d->result != VK_SUCCESS) dm_m4_overlay_discard(d->overlay);
++                if (d->result != VK_SUCCESS) {
++                    const uint64_t start = m4_phase_ticks();
++                    dm_m4_overlay_discard(d->overlay);
++                    neutral_wsi_overlay_discard_ticks = m4_phase_ticks() - start;
++                }
+             } else {
+                 d->result = dm_m4_window_present_fill(w, d->width, d->height, d->format, d->fill, d->source);
+             }
+diff --git a/dm/windows/tools/m4_draw.c b/dm/windows/tools/m4_draw.c
+--- a/dm/windows/tools/m4_draw.c
++++ b/dm/windows/tools/m4_draw.c
+@@ -5,6 +5,7 @@
+ #include "m4_draw_d16.h"
+ #include "m4_phase.h"
+ #include "m4_bytes_equal.h"
++#include "neutral.h"
+ 
+ #include <assert.h>
+ #include <stddef.h>
+@@ -259,6 +260,13 @@
+     const char *(*shadow_writer)(void *, uint32_t, struct dm_m4_draw_mutable_pixels);
+ };
+ 
++struct cache_ledger;
++enum { CACHE_IDENTITIES = 5 };
++struct cache_sample {
++    uint32_t ids[CACHE_IDENTITIES];
++    unsigned snapshot;
++};
++
+ struct draw_sample {
+     struct draw_image image;
+     // Borrowed for a miss in the current submission only. Clear on staging.
+@@ -270,6 +278,7 @@
+     struct draw_sample_key key;
+     uint32_t hash, bucket;
+     int resident;
++    struct cache_sample cache;
+     struct draw_transfer levels[DRAW_MIPS];
+ };
+ 
+@@ -380,6 +389,20 @@
+ struct gmem_rejection {
+     uintptr_t begin, end;
+     uint64_t retry_after;
++};
++
++enum neutral_prep_slot {
++    PREP_GEOMETRY, PREP_GMEM_COLLECT, PREP_BINDINGS_OTHER, PREP_TRIM_OTHER,
++    PREP_DESTROY_TRIM, PREP_DESTROY_REPLACE, PREP_IMAGE_CREATE, PREP_WATCH, PREP_BYTES_COMPARE,
++    PREP_PLAN_BACKING, PREP_PIPELINE, PREP_TARGETS, PREP_RESERVE_BUFFER, PREP_DESCRIPTORS,
++    PREP_GMEM_UPLOAD_OTHER, PREP_GMEM_STAGED_COPY, PREP_BUFFER_VERTEX_COPY,
++    PREP_SAMPLE_UPLOAD_OTHER, PREP_SAMPLE_WRITE_MIPS, PREP_SAMPLE_COPY_PLANES,
++    PREP_SAMPLE_SNAPSHOT, PREP_SAMPLE_COMMANDS, PREP_UPLOAD_TARGETS, PREP_RENDERING_SETUP,
++    PREP_SAMPLE_MATERIALIZE = 26,
++    PREP_COMPLETED = 27,
++};
++struct neutral_prep {
++    uint64_t ticks[PREP_COMPLETED];
+ };
+ 
+ struct dm_m4_draw {
+@@ -460,6 +483,7 @@
+     uint32_t sample_lookup_capacity;
+     VkDeviceSize sample_image_bytes;
+     size_t sample_snapshot_bytes;
++    struct cache_ledger *cache;
+     dm_m4_sample_watch sample_watch;
+     struct draw_storage_image *storage_images;
+     uint32_t storage_image_count, storage_image_capacity;
+@@ -473,6 +497,8 @@
+     struct compute_pipeline compute_pipelines[COMPUTE_PIPELINE_CACHE_SIZE];
+     struct draw_pipeline pipelines[PIPELINE_CACHE_SIZE];
+     uint64_t serial;
++    // Borrowed only while graphics PREP is inside an instrumented shared helper.
++    struct neutral_prep *neutral_prep;
+ };
+ 
+ static int32_t sampled_format_sign(VkFormat format);
+@@ -481,12 +507,52 @@
+ static VkResult sampled_module(struct dm_m4_draw *d, const struct dm_m4_shader *shader,
+                                struct sampled_types types, VkShaderModule *out, const char **step);
+ 
++static uint64_t neutral_prep_begin(const struct dm_m4_draw *d)
++{
++    return d->neutral_prep ? m4_phase_ticks() : 0;
++}
++
++static void neutral_prep_end(struct neutral_prep *prep, unsigned slot, uint64_t start)
++{
++    if (start) prep->ticks[slot] += m4_phase_ticks() - start;
++}
++
++static void neutral_prep_next(struct neutral_prep *prep, unsigned slot, uint64_t *start)
++{
++    if (*start) {
++        const uint64_t end = m4_phase_ticks();
++        prep->ticks[slot] += end - *start;
++        *start = end;
++    }
++}
++
++static void neutral_prep_publish(struct neutral_prep *prep)
++{
++    // Subtract child scopes once so the printed slots partition graphics PREP.
++    uint64_t *t = prep->ticks;
++    t[PREP_BINDINGS_OTHER] -= t[PREP_TRIM_OTHER] + t[PREP_IMAGE_CREATE] + t[PREP_WATCH] +
++                              t[PREP_BYTES_COMPARE] + t[PREP_SAMPLE_MATERIALIZE];
++    t[PREP_TRIM_OTHER] -= t[PREP_DESTROY_TRIM];
++    t[PREP_IMAGE_CREATE] -= t[PREP_DESTROY_REPLACE];
++    t[PREP_GMEM_UPLOAD_OTHER] -= t[PREP_GMEM_STAGED_COPY];
++    t[PREP_SAMPLE_UPLOAD_OTHER] -= t[PREP_SAMPLE_WRITE_MIPS] + t[PREP_SAMPLE_COPY_PLANES] +
++                                   t[PREP_SAMPLE_SNAPSHOT] + t[PREP_SAMPLE_COMMANDS];
++    t[PREP_RENDERING_SETUP] -= t[PREP_UPLOAD_TARGETS];
++    for (unsigned i = 0; i < PREP_COMPLETED; ++i)
++        if (t[i]) neutral_add(i, t[i]);
++    neutral_add(PREP_COMPLETED, 1);
++}
++
++#include "m4_cache_ledger.inc"
+ #include "m4_draw_resources.inc"
+ #include "m4_draw_pipeline.inc"
+ #include "m4_compute_resources.inc"
+ #include "m4_gmem_import.inc"
+ #include "m4_compute_gmem.inc"
++// Preserve the stock binding driver while passing its existing stage classification.
++#define prepare_sample(d, src, ci, used, index, step) prepare_sample(d, src, ci, used, index, step, compute)
+ #include "m4_draw_submit.inc"
++#undef prepare_sample
+ #include "m4_compute_submit.inc"
+ #include "m4_draw_numeric.inc"
+ #include "m4_texture_blit.inc"
+@@ -664,6 +730,7 @@
+         if (r != VK_SUCCESS) goto fail;
+     }
+     d16_init(d);
++    cache_attach(d);
+     *out = d;
+     return VK_SUCCESS;
+ fail:
+@@ -674,6 +741,7 @@
+ void dm_m4_draw_destroy(struct dm_m4_draw *d)
+ {
+     if (!d) return;
++    cache_detach(d);
+     const VkDevice vk = d->device->device;
+     if (d->gmem_import_count) gmem_wait_before_releasing(d);
+     else if (d->in_flight) (void)d->DeviceWaitIdle(vk);
+diff --git a/dm/windows/tools/m4_guest_resources.c b/dm/windows/tools/m4_guest_resources.c
+--- a/dm/windows/tools/m4_guest_resources.c
++++ b/dm/windows/tools/m4_guest_resources.c
+@@ -89,6 +89,7 @@
+     struct dm_m4_draw_sample_upload upload;
+     struct dm_m4_guest_resources *workspace;
+     struct texture_view view;
++    struct staged_image *ledger_next;
+ };
+ 
+ struct bindless_slot {
+@@ -1519,6 +1520,21 @@
+     };
+     sample->image.upload = &sample->upload;
+ }
++static __declspec(thread) struct staged_image *eager_buckets[256];
++static __declspec(thread) int eager_active;
++static unsigned eager_hash(const void *p) { return (unsigned)(((uintptr_t)p >> 4) ^ ((uintptr_t)p >> 12)) & 255; }
++const struct dm_m4_draw_sample_upload *ledger_eager_key(const struct dm_m4_draw_sampled_image *src) {
++    if (!eager_active) return NULL;
++    for (struct staged_image *s=eager_buckets[eager_hash(src)]; s; s=s->ledger_next)
++        if (&s->image==src) return &s->upload;
++    return NULL;
++}
++static void ledger_note_eager(struct preparation *p, struct staged_image *s,const struct texture_view *v,uint64_t gen,unsigned id,unsigned kind) {
++    if (!gen) return;
++    defer_sample(p,s,v,gen,id,kind);
++    s->image.upload=NULL; /* metadata only; submit sees original decoded eager planes */
++    unsigned i=eager_hash(&s->image); s->ledger_next=eager_buckets[i]; eager_buckets[i]=s;
++}
+ 
+ static struct staged_image **fixed_sample_slot(struct preparation *p, unsigned id, unsigned kind) {
+     const uint32_t key = id | (uint32_t)kind << 20;
+@@ -1638,6 +1654,7 @@
+     staged->kind = recipe->image.type;
+     staged->image = image;
+     if (generation) defer_sample(p, staged, &view, generation, tid, recipe->image.type);
++    else if (p->groups && p->resolve->pool_generation) ledger_note_eager(p,staged,&view,p->resolve->pool_generation(p->resolve->context,0),tid,recipe->image.type);
+     *fixed_sample_slot(p, tid, recipe->image.type) = staged;
+     ++p->image_count;
+     out->texture = &staged->image;
+@@ -1899,6 +1916,7 @@
+         stored->image = image;
+         if (p->groups) {
+             if ((err = decode_sample(p, &view, &stored->image.levels))) return err;
++            ledger_note_eager(p,stored,&view,generation,slot->id,recipe->image.type);
+         } else {
+             defer_sample(p, stored, &view, generation, slot->id, recipe->image.type);
+         }
+@@ -2265,6 +2283,7 @@
+     memcpy(info.groups, dispatch->groups, sizeof(info.groups));
+     dm_m4_draw_support_init(&info.support);
+     reset_workspace(resources);
++    memset(eager_buckets,0,sizeof eager_buckets); eager_active=1;
+     struct preparation prep = {.workspace = resources, .state = state, .resolve = resolve,
+         .groups = info.groups, .gmem = session.cs->gmem};
+     error = stage_bindings(&prep, &info.cs, NVN_SHADER_STAGE_COMPUTE);
+@@ -2277,6 +2296,7 @@
+         else
+             error = step ? step : "Vulkan compute submission failed";
+     }
++    eager_active=0;
+     resources->writeback = NULL;
+     dm_m4_replay_end();
+     return error;
+diff --git a/dm/windows/tools/m4_window.c b/dm/windows/tools/m4_window.c
+--- a/dm/windows/tools/m4_window.c
++++ b/dm/windows/tools/m4_window.c
+@@ -7,6 +7,7 @@
+ #define VK_NO_PROTOTYPES
+ #endif
+ #include "m4_window.h"
++#include "neutral.h"
+ 
+ #include <limits.h>
+ #include <stdio.h>
+@@ -751,7 +752,7 @@
+     return 0;
+ }
+ 
+-static void capture_present(struct dm_m4_window *w, VkExtent2D extent, int bgra) {
++static unsigned capture_present(struct dm_m4_window *w, VkExtent2D extent, int bgra) {
+     struct frame_capture *capture = w->capture;
+     const uint64_t sequence = ++capture->sequence;
+     if (capture->present_count) InterlockedIncrement64(capture->present_count);
+@@ -759,13 +760,16 @@
+     // without writing every frame of a long opening movie to disk.
+     if (sequence != 1 && sequence % CAPTURE_INTERVAL &&
+         (capture->failed || GetFileAttributesW(capture->path) != INVALID_FILE_ATTRIBUTES ||
+-         GetLastError() != ERROR_FILE_NOT_FOUND)) return;
++         GetLastError() != ERROR_FILE_NOT_FOUND)) return 0;
+     if (write_capture(capture, w->mapped, extent, bgra)) {
+         capture->failed = 0;
+-    } else if (!capture->failed) {
++        return 1;
++    }
++    if (!capture->failed) {
+         fprintf(stderr, "[m4 window] could not update DM_CAPTURE_DIR/m4-latest.ppm\n");
+         capture->failed = 1;
+     }
++    return 0;
+ }
+ 
+ VkResult dm_m4_window_create(struct dm_m4_window **out, const wchar_t *title,
+@@ -825,6 +829,10 @@
+ const char *dm_m4_window_close_reason(const struct dm_m4_window *w) {
+     return w->close_reason;
+ }
++
++uint64_t neutral_wsi_qpc;
++uint64_t neutral_wsi_ppm_ticks, neutral_wsi_overlay_ticks;
++unsigned neutral_wsi_ppm_published;
+ 
+ VkResult dm_m4_window_present_observe(struct dm_m4_window *w, uint32_t width, uint32_t height,
+                                       VkFormat format, dm_m4_fill_frame fill, void *userdata,
+@@ -906,10 +914,21 @@
+     if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_SUBOPTIMAL_KHR) w->recreate = 1;
+     if (status == VK_ERROR_OUT_OF_DATE_KHR) return VK_NOT_READY;
+     if (status == VK_SUBOPTIMAL_KHR || status == VK_SUCCESS) {
++        neutral_wsi_qpc = m4_phase_ticks();
+         // The present was accepted. Its transfer only reads this mapped buffer,
+         // which stays intact until the next frame can reuse it.
+-        if (w->capture) capture_present(w, extent, bgra);
+-        if (accepted) accepted(observer, w->mapped, extent, w->extent, bgra);
++        neutral_wsi_ppm_ticks = neutral_wsi_overlay_ticks = 0;
++        neutral_wsi_ppm_published = 0;
++        if (w->capture) {
++            const uint64_t start = m4_phase_ticks();
++            neutral_wsi_ppm_published = capture_present(w, extent, bgra);
++            neutral_wsi_ppm_ticks = m4_phase_ticks() - start;
++        }
++        if (accepted) {
++            const uint64_t start = m4_phase_ticks();
++            accepted(observer, w->mapped, extent, w->extent, bgra);
++            neutral_wsi_overlay_ticks = m4_phase_ticks() - start;
++        }
+         return VK_SUCCESS;
+     }
+     return vk_error(status, "vkQueuePresentKHR");
+diff --git a/dm/windows/tools/m4_present.inc b/dm/windows/tools/m4_present.inc
+--- a/dm/windows/tools/m4_present.inc
++++ b/dm/windows/tools/m4_present.inc
+@@ -129,13 +129,26 @@
+     return VK_SUCCESS;
+ }
+ 
++// Published by the WSI thread before signaling the dm_display_frame reply.
++// The caller holds submit_lock and display_lock across the handoff.
++extern uint64_t neutral_wsi_qpc;
++extern uint64_t neutral_wsi_ppm_ticks, neutral_wsi_overlay_ticks, neutral_wsi_overlay_discard_ticks;
++extern unsigned neutral_wsi_ppm_published;
++
+ // 0=headless, 1=queued to WSI, 2=window temporarily unavailable.
+ static int present_display(const struct headless_window *owner, const struct headless_texture *texture,
+                            const NVNrectangle *crop) {
++    neutral_present(1);
++    const uint64_t start = m4_phase_ticks();
+     AcquireSRWLockExclusive(&display_lock);
+     const struct display_binding *entry = displays;
+     while (entry && entry->owner != owner) entry = entry->next;
+-    if (!entry) { ReleaseSRWLockExclusive(&display_lock); return 0; }
++    if (!entry) {
++        ReleaseSRWLockExclusive(&display_lock);
++        neutral_add(25, m4_phase_ticks() - start);
++        neutral_present(0);
++        return 0;
++    }
+     struct scanout_source src = {.desc = texture->desc};
+     nvn_texlayout layout;
+     if (src.desc.target != NVN_TEXTURE_TARGET_2D || src.desc.samples > 1 || !texture_layout(&src.desc, &layout))
+@@ -160,13 +173,35 @@
+         dm_fail("nvnQueuePresentTexture: crop exceeds scanout texture");
+     struct dm_m4_overlay_frame frame;
+     const int capture = dm_display_overlay(entry->display) != NULL;
+-    if (capture) frame = (struct dm_m4_overlay_frame){
+-        .guest_frame = owner->presents + 1, .storage = src.bytes,
+-        .x = (uint32_t)src.crop.x, .y = (uint32_t)src.crop.y, .ambiguous = ambiguous_display(entry)};
++    uint64_t capture_pre = 0;
++    if (capture) {
++        const uint64_t capture_start = m4_phase_ticks();
++        frame = (struct dm_m4_overlay_frame){
++            .guest_frame = owner->presents + 1, .storage = src.bytes,
++            .x = (uint32_t)src.crop.x, .y = (uint32_t)src.crop.y, .ambiguous = ambiguous_display(entry)};
++        capture_pre = m4_phase_ticks() - capture_start;
++    }
+     VkResult r = dm_display_frame(entry->display, (uint32_t)src.crop.width, (uint32_t)src.crop.height,
+                                   format, fill_scanout, &src, capture ? &frame : NULL);
+     ReleaseSRWLockExclusive(&display_lock);
+     if (r != VK_SUCCESS && r != VK_NOT_READY) dm_fail("nvnQueuePresentTexture: Vulkan present returned %d", (int)r);
++    const uint64_t end = m4_phase_ticks();
++    neutral_present(0);
++    neutral_add(30, capture_pre); // Overlay metadata before the attempted WSI accept.
++    if (r == VK_SUCCESS) {
++        const uint64_t scanout = neutral_wsi_qpc;
++        // Keep slot 25 inclusive; its post-accept tail and capture subsets
++        // belong to the interval ending at the next successful WSI accept.
++        neutral_add(25, scanout - start);
++        neutral_scanout(scanout);
++        neutral_add(25, end - scanout);
++        neutral_add(28, neutral_wsi_ppm_ticks);
++        neutral_add(29, neutral_wsi_overlay_ticks);
++        neutral_add(31, neutral_wsi_ppm_published);
++    } else {
++        neutral_add(25, end - start);
++        if (capture) neutral_add(30, neutral_wsi_overlay_discard_ticks);
++    }
+     m4_phase_present();
+     return r == VK_SUCCESS ? 1 : 2;
+ }
+diff --git a/dm/windows/tools/m4_compute_gmem.inc b/dm/windows/tools/m4_compute_gmem.inc
+--- a/dm/windows/tools/m4_compute_gmem.inc
++++ b/dm/windows/tools/m4_compute_gmem.inc
+@@ -653,10 +653,12 @@
+         for (uint64_t c = first; c < last && c <= UINT32_MAX / DMSH_GMEM_MAP_ENTRIES; ++c)
+             table[c % DMSH_GMEM_MAP_ENTRIES].hint = (uint32_t)(c * DMSH_GMEM_MAP_ENTRIES + i);
+     }
++    const uint64_t staged_copy = neutral_prep_begin(d);
+     for (uint32_t i = 0; i < d->gmem_count; ++i) {
+         const struct gmem_range *r = &d->gmem_ranges[i];
+         if (!r->imported) memcpy(d->mapped + r->offset, r->span.host, r->span.size);
+     }
++    neutral_prep_end(d->neutral_prep, PREP_GMEM_STAGED_COPY, staged_copy);
+     if (d->gmem_writes) memset(d->mapped + d->gmem_log_offset, 0, GMEM_LOG_BYTES);
+     *entry_count = count;
+     return VK_SUCCESS;
+diff --git a/dm/windows/tools/m4_draw_resources.inc b/dm/windows/tools/m4_draw_resources.inc
+--- a/dm/windows/tools/m4_draw_resources.inc
++++ b/dm/windows/tools/m4_draw_resources.inc
+@@ -156,13 +156,20 @@
+     *image = (struct draw_image){0};
+ }
+ 
++enum { DRAW_SAMPLE_IMAGE_USAGE = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
++
+ static VkResult create_draw_image(struct dm_m4_draw *d, struct draw_image *out, const VkImageCreateInfo *ci,
+                                   const char **step)
+ {
++    const uint64_t replacing = ci->usage == DRAW_SAMPLE_IMAGE_USAGE && (out->view || out->image || out->memory)
++        ? neutral_prep_begin(d) : 0;
+     destroy_image(d, out);
++    neutral_prep_end(d->neutral_prep, PREP_DESTROY_REPLACE, replacing);
+     const VkDevice vk = d->device->device;
+     VkResult r = d->CreateImage(vk, ci, NULL, &out->image);
+     if (r != VK_SUCCESS) return failure(step, "create staged image", r);
++    uint64_t *const cache = ci->usage == DRAW_SAMPLE_IMAGE_USAGE ? cache_path(d) : NULL;
++    if (cache) ++cache[C_vk_create];
+     VkMemoryRequirements mem;
+     d->GetImageMemoryRequirements(vk, out->image, &mem);
+     uint32_t type = memory_type(d, mem.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+@@ -173,6 +180,10 @@
+     r = d->AllocateMemory(vk, &ai, NULL, &out->memory);
+     if (r != VK_SUCCESS) return failure(step, "allocate staged image memory", r);
+     out->allocation_size = mem.size;
++    if (cache) {
++        ++cache[C_vk_alloc];
++        cache[C_vk_bytes] += mem.size;
++    }
+     r = d->BindImageMemory(vk, out->image, out->memory, 0);
+     return r == VK_SUCCESS ? r : failure(step, "bind staged image memory", r);
+ }
+@@ -193,6 +204,7 @@
+         if ((out->features & features) == features) return VK_SUCCESS;
+         return failure(step, "cached draw image format lacks required optimal-tiling features", VK_ERROR_FORMAT_NOT_SUPPORTED);
+     }
++    const uint64_t creating = usage == DRAW_SAMPLE_IMAGE_USAGE ? neutral_prep_begin(d) : 0;
+     VkFormatProperties properties;
+     d->GetPhysicalDeviceFormatProperties(d->device->physical, format, &properties);
+     if ((properties.optimalTilingFeatures & features) != features)
+@@ -227,6 +239,10 @@
+     };
+     r = d->CreateImageView(vk, &vi, NULL, &out->view);
+     if (r != VK_SUCCESS) return failure(step, "create staged draw image view", r);
++    if (usage == DRAW_SAMPLE_IMAGE_USAGE) {
++        uint64_t *const cache = cache_path(d);
++        if (cache) ++cache[C_vk_view];
++    }
+     out->format = format;
+     out->width = width;
+     out->height = height;
+@@ -237,6 +253,7 @@
+     out->cube = cube;
+     out->aspects = aspects;
+     out->components = components;
++    neutral_prep_end(d->neutral_prep, PREP_IMAGE_CREATE, creating);
+     return VK_SUCCESS;
+ }
+ 
+@@ -256,8 +273,6 @@
+ {
+     return ensure_image_shape(d, out, format, width, height, 0, levels, 0, aspects, components, usage, features, step);
+ }
+-
+-struct draw_block { uint32_t width, height, bytes; };
+ 
+ static uint32_t depth_bytes(VkFormat format)
+ {
+@@ -485,7 +500,7 @@
+ }
+ 
+ static int same_sample_backing(struct dm_m4_draw *d, struct draw_sample *sample,
+-                               const struct dm_m4_draw_sample_upload *upload)
++                               const struct dm_m4_draw_sample_upload *upload, unsigned *facts, unsigned dirty)
+ {
+     if (!sample->resident || !sample->snapshot || sample->snapshot_size != upload->layer_bytes * upload->layers)
+         return 0;
+@@ -495,7 +510,9 @@
+     // layers watch the enclosing span; writes in its gaps only cost a miss.
+     if (d->sample_watch && sample->snapshot_size >= 4096) {
+         const size_t span = (upload->layers - 1u) * upload->layer_stride + upload->layer_bytes;
++        const uint64_t watching = neutral_prep_begin(d);
+         next = d->sample_watch(upload->encoded, span, sample->validated, &clean);
++        neutral_prep_end(d->neutral_prep, PREP_WATCH, watching);
+     }
+     if (sample->validated && next && clean) {
+         sample->validated = next;
+@@ -505,28 +522,56 @@
+     m4_phase_bytes(M4_BYTES_SAMPLE_COMPARED, sample->snapshot_size);
+     // Observe BEFORE comparing: a store racing this read must still dirty
+     // the next interval. A mismatch must never establish an equality token.
++    const uint64_t comparing = neutral_prep_begin(d);
+     const int equal = sample_bytes_equal(sample, upload);
++    neutral_prep_end(d->neutral_prep, PREP_BYTES_COMPARE, comparing);
++    if (!equal) *facts |= dirty;
+     sample->validated = equal ? next : 0;
+     return equal;
+ }
+ 
+ enum { SAMPLE_CACHE_BYTES = 512u * 1024u * 1024u, SAMPLE_INACTIVE_SLOTS = 4096 };
++// Match the pinned cache policy unless this diagnostic build explicitly raises the image limit.
++#ifdef DM_FOREST_NEUTRAL_IMAGE_BUDGET_4G
++#define SAMPLE_IMAGE_BUDGET (UINT64_C(4) << 30)
++#else
++#define SAMPLE_IMAGE_BUDGET SAMPLE_CACHE_BYTES
++#endif
+ 
+ static void remember_sample_backing(struct dm_m4_draw *d, struct draw_sample *sample,
+                                     const struct dm_m4_draw_sample_upload *upload)
+ {
+     sample->validated = 0;
++    sample->cache.snapshot = CS_NONE;
+     size_t size = upload ? upload->layer_bytes * upload->layers : 0;
+     // Active images may exceed the cache budget. Such images still draw;
+     // they need fresh staging instead of a retained encoded snapshot.
+-    if (sample->image.allocation_size > SAMPLE_CACHE_BYTES ||
+-        size > SAMPLE_CACHE_BYTES - (d->sample_snapshot_bytes - sample->snapshot_size)) size = 0;
++    if (sample->image.allocation_size > SAMPLE_IMAGE_BUDGET) {
++        if (size && d->cache) {
++            sample->cache.snapshot = CS_IMAGE_CAP;
++            ++d->cache->pool[C_snapshot_image_cap];
++        }
++        size = 0;
++    } else if (size > SAMPLE_CACHE_BYTES - (d->sample_snapshot_bytes - sample->snapshot_size)) {
++        if (d->cache) {
++            sample->cache.snapshot = CS_TOTAL_CAP;
++            ++d->cache->pool[C_snapshot_total_cap];
++        }
++        size = 0;
++    }
+     if (size != sample->snapshot_size) {
+         d->sample_snapshot_bytes -= sample->snapshot_size;
+         free(sample->snapshot);
+         sample->snapshot = size ? malloc(size) : NULL;
+         sample->snapshot_size = sample->snapshot ? size : 0;
+         d->sample_snapshot_bytes += sample->snapshot_size;
++    }
++    if (d->cache) {
++        if (size && !sample->snapshot) {
++            sample->cache.snapshot = CS_ALLOC_FAILED;
++            ++d->cache->pool[C_snapshot_alloc_failed];
++        } else if (size) sample->cache.snapshot = CS_RETAINED;
++        cache_pool(d);
+     }
+     if (!upload || !sample->snapshot) return;
+     if (upload->layer_stride == upload->layer_bytes) {
+@@ -642,7 +687,7 @@
+ }
+ 
+ static uint32_t find_sample(struct dm_m4_draw *d, const struct draw_sample_key *key, uint32_t hash,
+-                            const struct dm_m4_draw_sampled_image *src)
++                            const struct dm_m4_draw_sampled_image *src, unsigned *facts)
+ {
+     const uint32_t mask = d->sample_lookup_capacity - 1u;
+     uint32_t inactive = UINT32_MAX;
+@@ -655,7 +700,7 @@
+             if (!key->shadow_writer || index < d->sample_count) return index;
+             inactive = index;
+         } else if (key->shadow_writer && index < d->sample_count &&
+-                   (s->upload || same_sample_backing(d, s, src->upload))) {
++                   (s->upload || same_sample_backing(d, s, src->upload, facts, CC_ALIAS_DIRTY))) {
+             // A pending writer would read the identical bytes at staging;
+             // a previously uploaded image must still match its snapshot.
+             m4_phase_sample_image(M4_SAMPLE_DEPTH_ALIAS_SHARED);
+@@ -686,21 +731,32 @@
+ 
+ static void trim_inactive_samples(struct dm_m4_draw *d)
+ {
++    const uint64_t trimming = neutral_prep_begin(d);
++    cache_pool(d);
+     while (d->sample_slots > d->sample_count &&
+-           (d->sample_image_bytes > SAMPLE_CACHE_BYTES ||
++           (d->sample_image_bytes > SAMPLE_IMAGE_BUDGET ||
+             d->sample_slots - d->sample_count > SAMPLE_INACTIVE_SLOTS)) {
++        unsigned loss = 0;
++        if (d->sample_image_bytes > SAMPLE_IMAGE_BUDGET) loss |= CL_TRIM_IMAGE;
++        if (d->sample_slots - d->sample_count > SAMPLE_INACTIVE_SLOTS) loss |= CL_TRIM_SLOTS;
+         struct draw_sample *sample = &d->samples[--d->sample_slots];
++        cache_release_sample(d, sample, loss, 1);
+         unindex_sample(d, sample);
+         d->sample_image_bytes -= sample->image.allocation_size;
+         d->sample_snapshot_bytes -= sample->snapshot_size;
++        const uint64_t destroying = (sample->image.view || sample->image.image || sample->image.memory)
++            ? neutral_prep_begin(d) : 0;
+         destroy_image(d, &sample->image);
++        neutral_prep_end(d->neutral_prep, PREP_DESTROY_TRIM, destroying);
+         free(sample->snapshot);
+         *sample = (struct draw_sample){0};
+     }
+-}
+-
+-static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sampled_image *src,
+-                               const VkSamplerCreateInfo *ci, VkDeviceSize *used, uint32_t *index, const char **step)
++    cache_pool(d);
++    neutral_prep_end(d->neutral_prep, PREP_TRIM_OTHER, trimming);
++}
++
++static VkResult prepare_sample_impl(struct dm_m4_draw *d, const struct dm_m4_draw_sampled_image *src,
++                                    const VkSamplerCreateInfo *ci, VkDeviceSize *used, uint32_t *index, const char **step)
+ {
+     if (!src || (!src->levels && !src->upload) || !src->level_count ||
+         (src->depth && src->array_layers) || (src->cube && (src->depth || src->array_layers || src->width != src->height)))
+@@ -725,23 +781,31 @@
+         .shadow_writer = upload->share_depth_backing &&
+             (src->format == VK_FORMAT_D16_UNORM || src->format == VK_FORMAT_D32_SFLOAT) ? upload->write_mip : NULL,
+     };
++    struct cache_request observed = {0};
++    cache_prepare(d, src, &key, &observed);
+     const uint32_t hash = sample_hash(&key);
+     VkResult r = prepare_sample_lookup(d, d->sample_slots + 1u);
+     if (r != VK_SUCCESS) return failure(step, "allocate sampled image lookup", r);
+-    const uint32_t i = find_sample(d, &key, hash, src);
++    const uint32_t i = find_sample(d, &key, hash, src, &observed.facts);
+     if (i != UINT32_MAX) {
+         struct draw_sample *sample = &d->samples[i];
+         if ((sample->image.features & features) != features)
+             return failure(step, "cached draw image format lacks required optimal-tiling features", VK_ERROR_FORMAT_NOT_SUPPORTED);
+-        if (i < d->sample_count) { *index = i; return VK_SUCCESS; }
++        if (i < d->sample_count) {
++            *index = i;
++            cache_success(d, &observed, sample, sample->key.id == key.id ? C_active : C_active_alias);
++            return VK_SUCCESS;
++        }
+         struct draw_sample *next = &d->samples[d->sample_count];
+         swap_sample_slots(d, d->sample_count, i);
+-        if (key.generation && same_sample_backing(d, next, upload)) {
++        if (key.generation && same_sample_backing(d, next, upload, &observed.facts, CC_EXACT_DIRTY)) {
+             next->upload = NULL;
+             next->pixels = NULL;
+             *index = d->sample_count++;
++            cache_success(d, &observed, next, C_retained_verified);
+             return VK_SUCCESS;
+         }
++        observed.snapshotless_refresh = key.generation && !next->snapshot;
+     }
+     const uint32_t limit = src->cube ? d->limits.maxImageDimensionCube :
+                            src->depth ? d->limits.maxImageDimension3D : d->limits.maxImageDimension2D;
+@@ -766,8 +830,14 @@
+                          d->samples[d->sample_count].resident;
+     uint32_t slots = d->sample_slots;
+     if (slots == d->sample_count || (preserve && slots - d->sample_count < SAMPLE_INACTIVE_SLOTS &&
+-        d->sample_image_bytes < SAMPLE_CACHE_BYTES && d->sample_snapshot_bytes < SAMPLE_CACHE_BYTES))
++        d->sample_image_bytes < SAMPLE_IMAGE_BUDGET && d->sample_snapshot_bytes < SAMPLE_CACHE_BYTES))
+         ++slots;
++    unsigned loss = 0;
++    if (preserve && slots == d->sample_slots) {
++        if (d->sample_image_bytes >= SAMPLE_IMAGE_BUDGET) loss |= CL_REKEY_IMAGE;
++        if (d->sample_snapshot_bytes >= SAMPLE_CACHE_BYTES) loss |= CL_REKEY_SNAPSHOT;
++        if (slots - d->sample_count >= SAMPLE_INACTIVE_SLOTS) loss |= CL_REKEY_SLOTS;
++    }
+     void *samples = d->samples;
+     r = grow_array(&samples, sizeof *d->samples, slots, &d->sample_capacity, 1);
+     if (r != VK_SUCCESS) return failure(step, "grow staged sampled images", r);
+@@ -790,7 +860,9 @@
+     struct draw_sample *sample = &d->samples[d->sample_count];
+     const struct dm_m4_draw_pixels *pixels = upload && upload->write_mip ? NULL : src->levels;
+     if (upload && upload->materialize) {
++        const uint64_t materializing = neutral_prep_begin(d);
+         const char *err = upload->materialize(upload->context, &pixels);
++        neutral_prep_end(d->neutral_prep, PREP_SAMPLE_MATERIALIZE, materializing);
+         if (err || !pixels)
+             return failure(step, err ? err : "empty checked sampled mip data", VK_ERROR_INITIALIZATION_FAILED);
+     }
+@@ -801,26 +873,59 @@
+                          mip_size(src->depth, mip), block, used, &sample->levels[mip]))
+             return failure(step, "invalid linear sampled image rows", VK_ERROR_INITIALIZATION_FAILED);
+     }
++    const int changing_identity = d->cache && memcmp(sample->cache.ids, observed.ids, sizeof observed.ids) != 0;
++    const unsigned cause = d->cache ? cache_cause_mask(d, &observed) : 0u;
++    if (!loss && changing_identity && i == UINT32_MAX && !sample->resident &&
++        (sample->cache.snapshot == CS_IMAGE_CAP || sample->cache.snapshot == CS_TOTAL_CAP))
++        loss = CL_REKEY_SNAPSHOTLESS_CAP;
++    if (!loss) loss = CL_OTHER;
++    if (changing_identity) cache_release_sample(d, sample, loss, 0);
+     unindex_sample(d, sample);
+     sample->resident = 0;
+     d->sample_image_bytes -= sample->image.allocation_size;
++    uint64_t *const path = cache_path(d);
++    const struct cache_physical before = cache_physical(path);
+     r = ensure_image_view(d, &sample->image, src->format, src->width, src->height, src->depth, src->level_count,
+                           src->array_layers, src->cube, aspects, src->components,
+-                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, features, step);
++                          DRAW_SAMPLE_IMAGE_USAGE, features, step);
++    const int created = cache_classify(d, &observed, before, cause, r);
+     if (r != VK_SUCCESS) {
++        if (!changing_identity) cache_release_sample(d, sample, CL_OTHER, 0);
+         destroy_image(d, &sample->image);
+         remember_sample_backing(d, sample, NULL);
++        cache_pool(d);
+         return r;
+     }
+     d->sample_image_bytes += sample->image.allocation_size;
+     if (event != M4_SAMPLE_IMAGE_EVENTS) m4_phase_sample_image(event);
++    if (path) {
++        if (event == M4_SAMPLE_IMAGE_ALLOCATED) ++path[C_stock_allocated];
++        if (event == M4_SAMPLE_IMAGE_REPLACED) ++path[C_stock_replaced];
++        if (event == M4_SAMPLE_IMAGE_REPLACEMENT_AVOIDED) ++path[C_stock_replacement_avoided];
++    }
+     sample->key = key;
+     sample->hash = hash;
+     sample->upload = upload;
+     sample->pixels = pixels;
+     index_sample(d, d->sample_count);
+     *index = d->sample_count++;
++    cache_install(d, sample, &observed);
++    cache_success(d, &observed, sample, created ? C_created_request : C_upload_only);
+     return VK_SUCCESS;
++}
++
++static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sampled_image *src,
++                               const VkSamplerCreateInfo *ci, VkDeviceSize *used, uint32_t *index,
++                               const char **step, int compute)
++{
++    struct cache_ledger *const cache = d->cache;
++    if (cache) cache->path = compute ? CP_COMPUTE : CP_GRAPHICS;
++    VkResult r = prepare_sample_impl(d, src, ci, used, index, step);
++    if (cache) {
++        if (r == VK_SUCCESS) ++cache->by_path[cache->path][C_api_success];
++        cache->path = CP_NO_OBSERVER_PATH;
++    }
++    return r;
+ }
+ 
+ static VkResult upload_sample(struct dm_m4_draw *d, struct draw_sample *sample,
+@@ -833,6 +938,7 @@
+     sample->pixels = NULL;
+     const uint32_t layers = image_layer_count(image->array_layers, image->cube);
+     VkBufferImageCopy copies[DRAW_MIPS];
++    uint64_t mark = neutral_prep_begin(d);
+     for (uint32_t mip = 0; mip < image->levels; ++mip) {
+         struct draw_transfer t = sample->levels[mip];
+         copies[mip] = image_copy_region(&t, mip_size(image->width, mip), mip_size(image->height, mip), mip, image->aspects);
+@@ -852,14 +958,22 @@
+             }
+         }
+     }
++    neutral_prep_next(d->neutral_prep, upload && upload->write_mip ? PREP_SAMPLE_WRITE_MIPS : PREP_SAMPLE_COPY_PLANES,
++                      &mark);
+     // Capture the input before the GPU or CPU writeback can change the guest
+     // bytes. The submission publishes residency only after every check passes.
+     remember_sample_backing(d, sample, sample->key.generation ? upload : NULL);
++    neutral_prep_next(d->neutral_prep, PREP_SAMPLE_SNAPSHOT, &mark);
+     image_barrier(d, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+     d->CmdCopyBufferToImage(d->cmd, d->buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, image->levels, copies);
+     image_barrier(d, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, sample->snapshot ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : stages,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++    neutral_prep_end(d->neutral_prep, PREP_SAMPLE_COMMANDS, mark);
++    if (d->cache) {
++        const unsigned path = stages == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT ? CP_COMPUTE : CP_GRAPHICS;
++        ++d->cache->by_path[path][C_uploads_staged];
++    }
+     return VK_SUCCESS;
+ }
+diff --git a/dm/windows/tools/m4_draw_submit.inc b/dm/windows/tools/m4_draw_submit.inc
+--- a/dm/windows/tools/m4_draw_submit.inc
++++ b/dm/windows/tools/m4_draw_submit.inc
+@@ -1182,6 +1182,9 @@
+     if (!d || !info) return failure(step, "draw submit arguments", VK_ERROR_INITIALIZATION_FAILED);
+     m4_phase_draw();
+     const uint64_t prep_start = m4_phase_ticks();
++    uint64_t mark = prep_start;
++    struct neutral_prep prep = {0};
++    struct neutral_prep *const detail = prep_start ? &prep : NULL;
+     VkResult r = reset_recording(d, step);
+     if (r != VK_SUCCESS) return r;
+     const int mesh = info->ms.shader != NULL;
+@@ -1233,11 +1236,16 @@
+         total += stages[i].shader->binding_count;
+         gmem |= stages[i].shader->gmem;
+     }
++    neutral_prep_next(&prep, PREP_GEOMETRY, &mark);
+     r = gmem_prepare(d, &info->gmem, gmem, 0, &used, step);
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_GMEM_COLLECT, &mark);
+     struct sampled_types numeric[3] = {0};
++    d->neutral_prep = detail;
+     r = prepare_bindings(d, stages, stage_count, &info->support, &used, counts, total, numeric, step);
++    d->neutral_prep = NULL;
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_BINDINGS_OTHER, &mark);
+     // Validate aggregate limits before creating the graphics pipeline layout.
+     if (counts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] > d->limits.maxDescriptorSetUniformBuffers ||
+         counts[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] > d->limits.maxDescriptorSetStorageBuffers ||
+@@ -1251,9 +1259,11 @@
+     if (r != VK_SUCCESS) return r;
+     r = plan_buffer_bindings(d, total, 0, &used, &usage, step);
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_PLAN_BACKING, &mark);
+     struct draw_pipeline *pipeline;
+     r = get_pipeline(d, info, index.topology, index.restart, numeric, &pipeline, step);
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_PIPELINE, &mark);
+     // An empty scissor rejects samples before any depth/stencil operations.
+     // Still issue the draw for pre-raster and shader storage side effects.
+     const int rasterize = !info->pipeline.rasterization->rasterizerDiscardEnable &&
+@@ -1281,6 +1291,7 @@
+         if (r != VK_SUCCESS) return r;
+         d16_plan(d, info, &z, writes.colors, before_depth, &used, &d16);
+     }
++    neutral_prep_next(&prep, PREP_TARGETS, &mark);
+     VkDeviceSize vertex_offsets[DM_M4_NVN_VERTEX_SLOTS];
+     const VkPipelineVertexInputStateCreateInfo *v = info->pipeline.vertex_input;
+     if (indexed && !reserve(&used, index.staged_size, (VkDeviceSize)index.count * index.staged_size, &index.offset))
+@@ -1316,12 +1327,17 @@
+                 flag_step, (int)flag_result);
+     }
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_RESERVE_BUFFER, &mark);
+     VkDescriptorSet sets[3];
+     r = prepare_descriptor_sets(d, stages, stage_count, counts, sets, step);
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_DESCRIPTORS, &mark);
+     uint32_t gmem_entries;
++    d->neutral_prep = detail;
+     r = gmem_upload(d, &info->gmem, gmem, &gmem_entries, step);
++    d->neutral_prep = NULL;
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_GMEM_UPLOAD_OTHER, &mark);
+     if (info->samples_passed && !d->occlusion) {
+         const VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+             .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+@@ -1347,8 +1363,12 @@
+     const VkPipelineStageFlags shaders = (mesh ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) |
+         (info->ts.shader ? VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT : 0) |
+         (info->ps.shader ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0);
++    neutral_prep_next(&prep, PREP_BUFFER_VERTEX_COPY, &mark);
++    d->neutral_prep = detail;
+     r = upload_samples(d, shaders, step);
++    d->neutral_prep = NULL;
+     if (r != VK_SUCCESS) return r;
++    neutral_prep_next(&prep, PREP_SAMPLE_UPLOAD_OTHER, &mark);
+     if (info->rate_image) bind_rate_image(d, info->rate_image, &rate);
+     VkRenderingAttachmentInfoKHR color_info[DM_M4_NVN_COLOR_TARGETS];
+     for (uint32_t i = 0; i < color_count; ++i) {
+@@ -1356,7 +1376,9 @@
+             color_info[i] = (VkRenderingAttachmentInfoKHR){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
+             continue;
+         }
++        const uint64_t uploading = detail ? m4_phase_ticks() : 0;
+         upload_target(d, &info->colors[i], &colors[i]);
++        neutral_prep_end(&prep, PREP_UPLOAD_TARGETS, uploading);
+         color_info[i] = render_target(&colors[i], VK_IMAGE_ASPECT_COLOR_BIT);
+     }
+     const int have_z = depth && info->depth.format != VK_FORMAT_S8_UINT;
+@@ -1364,7 +1386,9 @@
+     VkRenderingAttachmentInfoKHR depth_info, stencil_info;
+     if (depth) {
+         d->d16.token = 0;
++        const uint64_t uploading = detail ? m4_phase_ticks() : 0;
+         upload_target(d, &info->depth, &z);
++        neutral_prep_end(&prep, PREP_UPLOAD_TARGETS, uploading);
+     }
+     if (have_z) depth_info = render_target(&z, VK_IMAGE_ASPECT_DEPTH_BIT);
+     if (have_stencil) stencil_info = render_target(&z, VK_IMAGE_ASPECT_STENCIL_BIT);
+@@ -1374,7 +1398,9 @@
+         .pDepthAttachment = have_z ? &depth_info : NULL,
+         .pStencilAttachment = have_stencil ? &stencil_info : NULL,
+     };
++    neutral_prep_end(&prep, PREP_RENDERING_SETUP, mark);
+     m4_phase_add(M4_PHASE_PREP, prep_start);
++    if (detail) neutral_prep_publish(&prep);
+     const uint64_t record_start = m4_phase_ticks();
+     d->CmdBeginRenderingKHR(d->cmd, &rendering);
+     if (info->samples_passed) d->CmdBeginQuery(d->cmd, d->occlusion, 0, VK_QUERY_CONTROL_PRECISE_BIT);
