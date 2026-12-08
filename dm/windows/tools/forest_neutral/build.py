@@ -85,6 +85,8 @@ def build(args):
         raise ValueError(f"MSVC linker not found: {link}")
 
     work = args.work.resolve()
+    # A candidate is a diff of the patched files as they stand after the counter overlay.
+    candidate = args.candidate_patch.resolve(strict=True) if args.candidate_patch else None
     pinned = args.pinned_build.resolve(strict=True)
     shaders = args.smoke_shaders.resolve(strict=True)
     if any(work.is_relative_to(parent) for parent in (REPO, pinned, shaders)):
@@ -153,6 +155,8 @@ def build(args):
                 raise ValueError(f"{Path(command[0]).name} exited {exc.returncode}; see {log_path}") from exc
 
         run([git, "apply", "--whitespace=nowarn", str(patch)], source, git_env)
+        if candidate:
+            run([git, "apply", "--whitespace=nowarn", "-C1", str(candidate)], source, git_env)
         run([*cc, "/c", "/showIncludes", *(str(overlay / name) for name in (*patched_tus, "phase_wrap.c"))])
         run([str(link), "/nologo", "/MACHINE:ARM64", "/DEBUG:FULL", "/INCREMENTAL:NO", "/OPT:REF,ICF",
              "/OUT:m2_host.exe", "/PDB:m2_host.pdb", *map(str, objects.values()),
@@ -174,6 +178,7 @@ def build(args):
                     for module, path in objects.items()},
         "overlay": {name: digest(overlay / name) for name in (*PATCHED, *ADDED)},
         "overlay_patch": digest(patch),
+        "candidate_patch": digest(candidate) if candidate else None,
         "msvc": os.environ.get("VCToolsVersion"), "windows_sdk": os.environ.get("WindowsSDKVersion"),
     }
     (work / "identity.json").write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
@@ -186,6 +191,7 @@ def main():
     parser.add_argument("--smoke-shaders", required=True, type=Path, help="external vk-shaders-layout2-var67 directory")
     parser.add_argument("--work", required=True, type=Path, help="new directory outside the checkout (parent must exist)")
     parser.add_argument("--image-budget", choices=("stock", "4g"), default="stock", help="4g is diagnostic-only; default is stock 512 MiB")
+    parser.add_argument("--candidate-patch", type=Path, help="diff against the pinned commit, limited to the patched files; applied after the counters")
     args = parser.parse_args()
     try:
         build(args)

@@ -118,6 +118,7 @@ Make a persistent Vulkan image per guest render-target storage the authority for
 - **Measured (2026-11-29, `BindingResident1795988194`):** retaining the 9.5 MiB binding was correct on the forest route (18,539 graphics reuses, one refresh per present, HUD frames and all 30 neutral intervals matched), but proving it clean by comparing every byte cost 8.33 s loading and 4.95 s neutral, and compare plus refresh was 32–34% slower than the plain copy in the fixture. The player is unchanged. So reuse is safe and the byte scan is not the proof to use ([game note](../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental), "Retaining the 9.5 MiB binding on N1X"). The remaining test is the same reuse proved by write tracking, with explicit invalidation for CPU stores, GPU writes and writeback, and remaps; if the proof is unavailable, upload normally.
 - Staging moves from one buffer reset per draw to a ring or per-submission arena. Stage 3 needs that anyway.
 - Apply the same rule to compute. `dm_m4_compute_submit` uses `gmem_prepare`, `gmem_upload` and `upload_buffers` before `CmdDispatch`; retain read-only inputs there too, and invalidate them on writable aliases, GPU writes, writeback or remap. Keep writable storage-image transfers separate from buffer staging.
+- **Measured (2026-11-30, `GmemDiag-20261130a`, `GmemImport2k-20261130a` to `c`):** every staged range was importable (page-aligned, stable private backing, under the 4 MiB minimum) and only staged because all 256 windows were in use; 0.015% of the staged bytes had changed since the range was last staged. The 256 is `GMEM_IMPORT_MAX`, not the driver's limit (`maxMemoryAllocationCount` is 4,294,967,295 on N1X). With 2,048 the forest stages nothing (2,108 ranges in 917 windows) and the neutral frame fell from about 5.1 s to 3.9 s. So importing does this stage's work for draws without write tracking. Held at 256: the mist patches then show in most frames (see Next).
 - **Exit:** staged bytes per neutral frame fall from about 10 GB to the changed pages; scanouts match.
 
 ### Stage 3 — one fence per submission
@@ -141,10 +142,23 @@ With Stages 1 and 2 done, a draw no longer needs its results before the next dra
 
 Cache the Vulkan image by texture serial and shared storage key, validated by write-watch stamps and the GPU-write record, and re-upload only written levels. Images then live as long as their texture, which removes the per-frame create and destroy traffic without an allocator. A GPU deswizzle can follow; it is not needed for the first cut.
 
+**Measured (2026-11-29):** the existing cache evicted its most recently used images, and its 512 MiB limit is below what one forest frame samples. Least-recently-used eviction with a limit near 4 GiB cut image creations from 1,078 to 51 per neutral frame and the frame from 6.77 s to about 5.0 s (single runs; [game note](../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental), "Sampled-image cache"). Removing the table generation from the key did nothing by itself. What remains for this stage: validation by write tracking so the snapshots (as much memory again) can go, and one image per backing instead of per registration.
+
 ### Later
 
 Present on its own thread with display pacing; thread placement, timer resolution and profile-guided builds. None of these matters until the frame is within reach of the display interval.
 
 ## Next
 
-Stay on **Stage 5**. The [4 GiB image-only test](../dm/games/0400486024DEC000/README.md#image-budget-only-experiment-4-gib-rejected) eliminated image-cap losses but filled the unchanged snapshot pool, and failed the visual and complete-window gates. Keep production budgets unchanged. Before changing retention, trace which stable registration/backing holds each snapshot across generations, its last loss and next reuse, and how often refusing a new snapshot forces upload. Investigate the full-scene mismatches before qualifying a candidate. Stage 2's write-tracking follow-up stays paused.
+State on 2026-11-30 (single diagnostic runs on N1X; [game note](../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental)):
+
+| Change | Neutral frame | State |
+|---|---:|---|
+| Before | about 6.8 s | |
+| Sampled-image cache: least-recently-used eviction, limit from physical memory, one image per backing | about 5.1 s | candidate in the tree; not yet a timed pair |
+| Import cap 256 to 2,048 (Stage 2: nothing staged per draw) | about 3.9 s | held: the mist patches then show in most frames |
+| Graphics pipeline cache 8 to 4,096 entries | about 3.66 s | candidate in the tree; measured only with the cap at 2,048 |
+
+1. **The mist patches gate the import cap.** They are a non-finite colour from the mist shader with a finite, non-zero alpha; the Metal blend rule does not catch them and their cause is open (game note, "Mist bright patches"). Next: read back the mist target at the bad texels and compare intermediate values with the Metal build for the same draw.
+2. **Measure the tree as it stands** (both caches, cap 256), then a timed control/candidate/candidate/control pair.
+3. **Then by size, per present at the 3.7 s level:** fence wait about 780 ms with 270 ms of GPU work (Stage 3, after Stages 1 and 2); render-target writeback about 490 ms and compare about 200 ms (Stage 1); preparation about 800 ms, not yet split again; about 1.8 s outside the draw path (compute dispatches, presentation, the guest), not yet split again.

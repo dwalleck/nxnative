@@ -654,6 +654,22 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** snapshot the texture, view, region, row and image strides at record time. At execution, earlier synchronous draws and clears have written back to guest storage. Read the selected blocks in linear row order into the writable destination, preserving row and layer padding. The transfer shares the upload path's geometry and bounds checks; it does not need a second Vulkan submission.
 - **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental).
 
+### Windows sampled-image cache evicted its newest images
+
+- **Symptom:** on Windows ARM64 a scene with many textures spends most of each frame preparing draws; the phase counters show about as many sampled-image creations per present as draws, with almost no sampled bytes uploaded from changed data.
+- **Cause:** two things in [`m4_draw_resources.inc`](../../dm/windows/tools/m4_draw_resources.inc). `trim_inactive_samples` destroyed the last slot of the sample table, but a hit swaps its slot with the first inactive one and a miss that grows the table moves the first inactive image to the tail, so the tail held the images used by the last draws and stale ones stayed. And the fixed 512 MiB limit was below what one frame samples, so no order could keep a frame.
+- **Fix:** general: each cached image records the draw clock of its last use and eviction takes the oldest inactive one; the limit is a sixteenth of physical memory, at least 512 MiB and at most 4 GiB (snapshots have the same limit again). Registrations (IDs) of the same storage, kind, layout and view share one cached image when the upload says its decoder reads nothing else (`share_backing`), which is every upload `m4_guest_resources.c` defers.
+- **Check:** the Vulkan draw fixture (`m4_draw_smoke.inc`): a new ID of a sharing upload takes the image retained for its backing with no decode and no new image; a non-sharing one reuses a compatible inactive image as storage.
+- **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental): Kokiri Forest, 1,078 creations per neutral present to 51 and about 6.8 s to 5.1 s a frame (single diagnostic runs; "Sampled-image cache" in the note).
+
+### Windows graphics pipeline cache of eight entries
+
+- **Symptom:** on Windows ARM64, hundreds of `vkCreateGraphicsPipelines` calls in every frame of a steady scene.
+- **Cause:** `get_pipeline` in [`m4_draw_pipeline.inc`](../../dm/windows/tools/m4_draw_pipeline.inc) kept eight pipelines and replaced the least recently used; a frame uses hundreds of shader and state combinations.
+- **Fix:** general: entries are allocated one at a time as they are needed, up to 4,096, found by a hash of the key before the full comparison; when full, the least recently used is replaced. Entries keep their address, and a numeric shader variant still destroys the pipelines made from its module when it is evicted.
+- **Open:** no fixture counts pipeline creations yet.
+- **Found on:** [Ocarina of Time, Windows ARM64](../../dm/games/0400486024DEC000/README.md#windows-arm64-bring-up-experimental): Kokiri Forest made about 300 pipelines per neutral present; with the larger cache, about 3.85 s to 3.66 s a frame (single runs with the import cap at 2,048; "Graphics pipeline cache of eight entries" in the note).
+
 ### `GetCommandMemorySize` read while another thread records
 
 - **Symptom:** `CRASH sig=11 addr=0x50` on a game thread, at `pc=main+0x385201c` in Super Smash Bros. Ultimate (`ldr x0, [x8, #0x10]` with `x8 = 0x40`), as a battle starts. Rare: it crashed on 1 of 2 battle starts in one run on a Mac mini and on none of 11 in another.

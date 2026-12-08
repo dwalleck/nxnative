@@ -550,6 +550,8 @@ The phases do not cover the frame. Recording, uploads and driver time outside th
 
 #### Repeat the Vulkan replay fixtures
 
+From the same directory, [`build_blend_zero_smoke.cmd`](../dm/windows/tools/build_blend_zero_smoke.cmd) builds `m4_blend_zero_smoke.exe`. With `DM_M4_BLEND_ZERO_SMOKE_EXE` set to it and SPIRV-Tools on `PATH`, `python -m unittest dm.tools.tests.test_windows_blend_zero` checks the [fragment guard for a NaN colour under a zero blend weight](reference/shaders.md#a-nan-colour-under-a-zero-blend-weight): the rewritten module validates, each float4 colour output is guarded at each return, and other stages are unchanged. It needs neither title data nor a Vulkan device.
+
 From the ARM64 build scratch directory after `build_host.cmd`, run [`build_texture_watch_smoke.cmd`](../dm/windows/tools/build_texture_watch_smoke.cmd) and `m2_texture_watch_smoke.exe` to check write-watch proofs with real Windows mappings. The smoke needs neither title data nor a Vulkan device.
 
 After `build_host.cmd`, in the ARM64 build scratch directory, set `DM_VK_SHADERS` to the offline library and run [the smoke](../dm/windows/tools/m4_shader_smoke.c):
