@@ -471,6 +471,167 @@ static int mesh_outputs(struct dm_m4_shader *shader, const uint32_t *code, size_
     return shader->mesh_topology && shader->mesh_vertices && shader->mesh_primitives;
 }
 
+struct blend_zero_emit {
+    uint32_t *out;
+    size_t capacity, size;
+};
+
+static void blend_zero_put(struct blend_zero_emit *e, const uint32_t *inst, size_t count)
+{
+    if (e->out && count <= e->capacity && e->size <= e->capacity - count)
+        memcpy(e->out + e->size, inst, count * sizeof(*inst));
+    e->size += count;
+}
+
+#define BLEND_ZERO_PUT(e, op, ...) do { \
+    const uint32_t args_[] = {__VA_ARGS__}; \
+    uint32_t inst_[1 + sizeof args_ / sizeof *args_]; \
+    inst_[0] = (uint32_t)(sizeof inst_ / sizeof *inst_) << 16 | (op); \
+    memcpy(inst_ + 1, args_, sizeof args_); \
+    blend_zero_put(e, inst_, sizeof inst_ / sizeof *inst_); \
+} while (0)
+
+size_t dm_m4_shader_guard_blend_zero(const uint32_t *code, size_t words, uint32_t *out, size_t capacity)
+{
+    enum {
+        OP_ENTRY_POINT = 15, OP_TYPE_FIRST = 19, OP_TYPE_BOOL = 20, OP_TYPE_INT = 21, OP_TYPE_FLOAT = 22,
+        OP_TYPE_VECTOR = 23, OP_TYPE_POINTER = 32, OP_TYPE_LAST = 39, OP_CONSTANT = 43,
+        OP_CONSTANT_COMPOSITE = 44, OP_CONSTANT_NULL = 46, OP_SPEC_CONSTANT = 50, OP_FUNCTION = 54,
+        OP_FUNCTION_END = 56, OP_VARIABLE = 59, OP_LOAD = 61, OP_STORE = 62, OP_DECORATE = 71,
+        OP_VECTOR_SHUFFLE = 79, OP_COMPOSITE_CONSTRUCT = 80, OP_COMPOSITE_EXTRACT = 81, OP_BITCAST = 124,
+        OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_SELECT = 169, OP_IEQUAL = 170, OP_FORD_EQUAL = 180,
+        OP_SHIFT_RIGHT_LOGICAL = 194, OP_BITWISE_AND = 199, OP_RETURN = 253,
+        DEC_SPEC_ID = 1, DEC_LOCATION = 30, DEC_INDEX = 32, MODEL_FRAGMENT = 4, STORAGE_OUTPUT = 3,
+        MAX_OUTPUTS = 32 / DM_M4_BLEND_ZERO_BITS, MAX_DECORATIONS = 64,
+    };
+    if (words < 5 || code[0] != 0x07230203 || !code[3] || code[3] >= 0x3fffffu) return 0;
+    uint32_t entry = 0, f32 = 0, u32 = 0, boolean = 0, v4f = 0, v3f = 0, v3u = 0, v3b = 0;
+    uint32_t located[MAX_DECORATIONS][2], second_source[MAX_DECORATIONS], pointers[8];
+    uint32_t outputs[MAX_OUTPUTS][2];
+    size_t located_count = 0, second_count = 0, pointer_count = 0, output_count = 0;
+    size_t types = 0, functions = 0, returns = 0;
+    int in_entry = 0;
+    for (size_t i = 5; i < words;) {
+        const uint32_t *inst = code + i, n = inst[0] >> 16, op = inst[0] & 0xffffu;
+        if (!n || n > words - i) return 0;
+        if (op == OP_ENTRY_POINT && n >= 3 && inst[1] == MODEL_FRAGMENT) {
+            if (entry) return words; // one guard per module; several entry points are not translated
+            entry = inst[2];
+        } else if (op == OP_DECORATE && n == 4) {
+            if (inst[2] == DEC_SPEC_ID && inst[3] == DM_M4_BLEND_ZERO_SPEC_ID) return words;
+            if (inst[2] == DEC_LOCATION && located_count < MAX_DECORATIONS) {
+                located[located_count][0] = inst[1];
+                located[located_count++][1] = inst[3];
+            } else if (inst[2] == DEC_INDEX && inst[3] && second_count < MAX_DECORATIONS) {
+                second_source[second_count++] = inst[1]; // a second blend source is not a stored colour
+            }
+        }
+        if (!types && op >= OP_TYPE_FIRST && op <= OP_TYPE_LAST) types = i;
+        if (op == OP_TYPE_FLOAT && n >= 3 && inst[2] == 32) f32 = inst[1];
+        else if (op == OP_TYPE_INT && n == 4 && inst[2] == 32 && !inst[3]) u32 = inst[1];
+        else if (op == OP_TYPE_BOOL && n == 2) boolean = inst[1];
+        else if (op == OP_TYPE_VECTOR && n == 4) {
+            if (f32 && inst[2] == f32 && inst[3] == 4) v4f = inst[1];
+            if (f32 && inst[2] == f32 && inst[3] == 3) v3f = inst[1];
+            if (u32 && inst[2] == u32 && inst[3] == 3) v3u = inst[1];
+            if (boolean && inst[2] == boolean && inst[3] == 3) v3b = inst[1];
+        } else if (op == OP_TYPE_POINTER && n == 4 && v4f && inst[2] == STORAGE_OUTPUT && inst[3] == v4f) {
+            if (pointer_count < sizeof pointers / sizeof *pointers) pointers[pointer_count++] = inst[1];
+        } else if (op == OP_VARIABLE && n >= 4 && inst[3] == STORAGE_OUTPUT && !functions) {
+            int is_float4 = 0, second = 0;
+            for (size_t j = 0; j < pointer_count; ++j) is_float4 |= pointers[j] == inst[1];
+            for (size_t j = 0; j < second_count; ++j) second |= second_source[j] == inst[2];
+            for (size_t j = 0; is_float4 && !second && j < located_count; ++j) {
+                if (located[j][0] != inst[2]) continue;
+                if (located[j][1] < MAX_OUTPUTS && output_count < MAX_OUTPUTS) {
+                    outputs[output_count][0] = inst[2];
+                    outputs[output_count++][1] = located[j][1];
+                }
+                break;
+            }
+        } else if (op == OP_FUNCTION && n == 5) {
+            if (!functions) functions = i;
+            in_entry = entry && inst[2] == entry;
+        } else if (op == OP_FUNCTION_END) {
+            in_entry = 0;
+        } else if (op == OP_RETURN && in_entry) {
+            ++returns;
+        }
+        i += n;
+    }
+    if (!entry || !output_count || !returns) return words;
+    if (!types || !functions || types > functions || !f32) return 0;
+
+    uint32_t bound = code[3];
+    const uint32_t spec = bound++;
+    struct blend_zero_emit e = {out, capacity, 0};
+    blend_zero_put(&e, code, types);
+    BLEND_ZERO_PUT(&e, OP_DECORATE, spec, DEC_SPEC_ID, DM_M4_BLEND_ZERO_SPEC_ID);
+    blend_zero_put(&e, code + types, functions - types);
+    if (!u32) { u32 = bound++; BLEND_ZERO_PUT(&e, OP_TYPE_INT, u32, 32, 0); }
+    if (!boolean) { boolean = bound++; BLEND_ZERO_PUT(&e, OP_TYPE_BOOL, boolean); }
+    if (!v3f) { v3f = bound++; BLEND_ZERO_PUT(&e, OP_TYPE_VECTOR, v3f, f32, 3); }
+    if (!v3u) { v3u = bound++; BLEND_ZERO_PUT(&e, OP_TYPE_VECTOR, v3u, u32, 3); }
+    if (!v3b) { v3b = bound++; BLEND_ZERO_PUT(&e, OP_TYPE_VECTOR, v3b, boolean, 3); }
+    BLEND_ZERO_PUT(&e, OP_SPEC_CONSTANT, u32, spec, 0);
+    // A float32 is NaN or Inf exactly when its exponent bits are all set.
+    const uint32_t exponent = bound++, exponents = bound++, zero = bound++, one = bound++, black = bound++;
+    const uint32_t mode_mask = bound++, at_zero = bound++, at_one = bound++;
+    BLEND_ZERO_PUT(&e, OP_CONSTANT, u32, exponent, UINT32_C(0x7f800000));
+    BLEND_ZERO_PUT(&e, OP_CONSTANT_COMPOSITE, v3u, exponents, exponent, exponent, exponent);
+    BLEND_ZERO_PUT(&e, OP_CONSTANT, f32, zero, 0);
+    BLEND_ZERO_PUT(&e, OP_CONSTANT, f32, one, UINT32_C(0x3f800000));
+    BLEND_ZERO_PUT(&e, OP_CONSTANT_NULL, v3f, black);
+    BLEND_ZERO_PUT(&e, OP_CONSTANT, u32, mode_mask, (1u << DM_M4_BLEND_ZERO_BITS) - 1u);
+    BLEND_ZERO_PUT(&e, OP_CONSTANT, u32, at_zero, 1);
+    BLEND_ZERO_PUT(&e, OP_CONSTANT, u32, at_one, 2);
+    uint32_t shifts[MAX_OUTPUTS];
+    for (size_t j = 0; j < output_count; ++j) {
+        shifts[j] = bound++;
+        BLEND_ZERO_PUT(&e, OP_CONSTANT, u32, shifts[j], DM_M4_BLEND_ZERO_BITS * outputs[j][1]);
+    }
+    in_entry = 0;
+    for (size_t i = functions; i < words;) {
+        const uint32_t *inst = code + i, n = inst[0] >> 16, op = inst[0] & 0xffffu;
+        if (op == OP_FUNCTION) in_entry = inst[2] == entry;
+        else if (op == OP_FUNCTION_END) in_entry = 0;
+        for (size_t j = 0; op == OP_RETURN && in_entry && j < output_count; ++j) {
+            const uint32_t variable = outputs[j][0];
+            const uint32_t colour = bound++, alpha = bound++, rgb = bound++, bits = bound++, masked = bound++;
+            const uint32_t nonfinite = bound++, shifted = bound++, mode = bound++, wants_zero = bound++;
+            const uint32_t wants_one = bound++, is_zero = bound++, is_one = bound++, first = bound++;
+            const uint32_t second = bound++, weightless = bound++, all = bound++, chosen = bound++;
+            const uint32_t guarded = bound++, result = bound++;
+            BLEND_ZERO_PUT(&e, OP_LOAD, v4f, colour, variable);
+            BLEND_ZERO_PUT(&e, OP_COMPOSITE_EXTRACT, f32, alpha, colour, 3);
+            BLEND_ZERO_PUT(&e, OP_VECTOR_SHUFFLE, v3f, rgb, colour, colour, 0, 1, 2);
+            BLEND_ZERO_PUT(&e, OP_BITCAST, v3u, bits, rgb);
+            BLEND_ZERO_PUT(&e, OP_BITWISE_AND, v3u, masked, bits, exponents);
+            BLEND_ZERO_PUT(&e, OP_IEQUAL, v3b, nonfinite, masked, exponents);
+            BLEND_ZERO_PUT(&e, OP_SHIFT_RIGHT_LOGICAL, u32, shifted, spec, shifts[j]);
+            BLEND_ZERO_PUT(&e, OP_BITWISE_AND, u32, mode, shifted, mode_mask);
+            BLEND_ZERO_PUT(&e, OP_IEQUAL, boolean, wants_zero, mode, at_zero);
+            BLEND_ZERO_PUT(&e, OP_IEQUAL, boolean, wants_one, mode, at_one);
+            BLEND_ZERO_PUT(&e, OP_FORD_EQUAL, boolean, is_zero, alpha, zero);
+            BLEND_ZERO_PUT(&e, OP_FORD_EQUAL, boolean, is_one, alpha, one);
+            BLEND_ZERO_PUT(&e, OP_LOGICAL_AND, boolean, first, wants_zero, is_zero);
+            BLEND_ZERO_PUT(&e, OP_LOGICAL_AND, boolean, second, wants_one, is_one);
+            BLEND_ZERO_PUT(&e, OP_LOGICAL_OR, boolean, weightless, first, second);
+            BLEND_ZERO_PUT(&e, OP_COMPOSITE_CONSTRUCT, v3b, all, weightless, weightless, weightless);
+            BLEND_ZERO_PUT(&e, OP_LOGICAL_AND, v3b, chosen, nonfinite, all);
+            BLEND_ZERO_PUT(&e, OP_SELECT, v3f, guarded, chosen, black, rgb);
+            BLEND_ZERO_PUT(&e, OP_VECTOR_SHUFFLE, v4f, result, guarded, colour, 0, 1, 2, 6);
+            BLEND_ZERO_PUT(&e, OP_STORE, variable, result);
+        }
+        blend_zero_put(&e, inst, n);
+        i += n;
+    }
+    if (bound >= 0x3fffffu) return 0;
+    if (out && e.size <= capacity) out[3] = bound;
+    return e.size;
+}
+#undef BLEND_ZERO_PUT
+
 size_t dm_m4_shader_specialize_point_size(uint32_t *code, size_t words)
 {
     enum {
@@ -669,6 +830,24 @@ VkResult dm_m4_shader_load(const struct dm_m4_device *device, const wchar_t *dir
         module_words = dm_m4_shader_specialize_point_size(code, module_words);
         if (!module_words) goto done;
         shader.point_size_fallback = module_words != h.spirv_size / sizeof(*code);
+    }
+    if (model == 4) {
+        const size_t guarded = dm_m4_shader_guard_blend_zero(code, module_words, NULL, 0);
+        if (!guarded) goto done;
+        if (guarded != module_words) {
+            uint32_t *with_guard = malloc(guarded * sizeof(*code));
+            if (!with_guard) {
+                result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                goto done;
+            }
+            if (dm_m4_shader_guard_blend_zero(code, module_words, with_guard, guarded) != guarded) {
+                free(with_guard);
+                goto done;
+            }
+            free(code);
+            code = with_guard;
+            module_words = guarded;
+        }
     }
     int physical = 0, nonuniform = 0;
     for (uint32_t i = 0; i < h.capability_count; ++i) {

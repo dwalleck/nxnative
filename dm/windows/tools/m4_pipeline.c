@@ -2,7 +2,22 @@
 #include "m4_pipeline.h"
 #include "m4_window.h"
 
+#include "m4_shader.h"
+
 #include <string.h>
+
+// Formats whose stored colour can be NaN or Inf.
+static int blend_zero_float_format(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 VkResult dm_m4_pipeline_create(const struct dm_m4_device *device,
                                const struct dm_m4_pipeline_info *info,
@@ -42,6 +57,27 @@ VkResult dm_m4_pipeline_create(const struct dm_m4_device *device,
     stages[stage_count - 1].pSpecializationInfo = info->primary_specialization;
     if (info->ps) { STAGE(VK_SHADER_STAGE_FRAGMENT_BIT, info->ps, info->ps_entry); }
 #undef STAGE
+    // The guard in the fragment module (dm_m4_shader_guard_blend_zero) follows
+    // this pipeline's blending, by the rule of the Metal backend's bz_word.
+    uint32_t blend_zero = 0;
+    for (uint32_t i = 0; i < color_count && i < 32u / DM_M4_BLEND_ZERO_BITS; ++i) {
+        const VkPipelineColorBlendAttachmentState *b = &info->blend->pAttachments[i];
+        if (!b->blendEnable || !blend_zero_float_format(info->color_formats[i]) ||
+            b->colorBlendOp == VK_BLEND_OP_MIN || b->colorBlendOp == VK_BLEND_OP_MAX ||
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR ||
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ||
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_SRC1_COLOR ||
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ||
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_SRC1_ALPHA ||
+            b->dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA)
+            continue;
+        const uint32_t mode = b->srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA ? 1u :
+                              b->srcColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ? 2u : 0u;
+        blend_zero |= mode << (DM_M4_BLEND_ZERO_BITS * i);
+    }
+    const VkSpecializationMapEntry blend_zero_entry = {DM_M4_BLEND_ZERO_SPEC_ID, 0, sizeof blend_zero};
+    const VkSpecializationInfo blend_zero_spec = {1, &blend_zero_entry, sizeof blend_zero, &blend_zero};
+    if (info->ps && blend_zero) stages[stage_count - 1].pSpecializationInfo = &blend_zero_spec;
     const VkPipelineInputAssemblyStateCreateInfo assembly = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = info->topology, .primitiveRestartEnable = info->primitive_restart_enable,

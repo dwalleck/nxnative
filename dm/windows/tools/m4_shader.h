@@ -10,6 +10,11 @@ enum { DM_M4_SPV_TASK_EXT = 5364, DM_M4_SPV_MESH_EXT = 5365 };
 // fallback. These IDs are internal to the in-memory shader module and PSO.
 #define DM_M4_POINT_SIZE_SPEC_ID UINT32_C(0x4e564e50)
 enum { DM_M4_POINT_SIZE_EXTRA_WORDS = 8 };
+// Fragment modules read a uint32 specialization with this ID: two bits per
+// color output location. 1: a non-finite rgb is written as 0 where alpha is
+// 0; 2: where alpha is 1. See dm_m4_shader_guard_blend_zero.
+#define DM_M4_BLEND_ZERO_SPEC_ID UINT32_C(0x4e56425a)
+enum { DM_M4_BLEND_ZERO_BITS = 2 };
 // Offline VPRS lowering uses a VkBool32 specialization, defaulting to viewport 0.
 #define DM_M4_VPRS_VIEWPORT_SPEC_ID UINT32_C(0x4e565250)
 
@@ -118,6 +123,19 @@ struct dm_m4_shader {
 // The writable span has DM_M4_POINT_SIZE_EXTRA_WORDS of capacity beyond words.
 // Returns the new word count, words if no fallback exists, or 0 if malformed.
 size_t dm_m4_shader_specialize_point_size(uint32_t *code, size_t words);
+
+// NVIDIA's float blender is set by NVN to make a term with a zero weight
+// zero whatever the colour (docs/reference/shaders.md, "A NaN colour under a
+// zero blend weight"); Vulkan's blends as IEEE does and stores the NaN. Add
+// a guard before each return of the fragment entry point, for every float4
+// colour output: under DM_M4_BLEND_ZERO_SPEC_ID's bits for its location, a
+// non-finite rgb with the alpha that makes the source weight zero is stored
+// as 0. The specialization defaults to 0, which changes nothing.
+// Writes the guarded module to out when it fits capacity. Returns the word
+// count needed, words if the module has nothing to guard or has the guard,
+// or 0 if malformed.
+size_t dm_m4_shader_guard_blend_zero(const uint32_t *code, size_t words, uint32_t *out, size_t capacity);
+
 
 struct dm_m4_sample_type {
     uint32_t binding;
