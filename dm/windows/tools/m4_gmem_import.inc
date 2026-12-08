@@ -1,7 +1,15 @@
 #include "m4_texture_gpu_exposure.inc"
 
-// Keep most device allocations available to the rest of replay. A window may
-// fill small committed gaps so several live runs can share an import slot.
+// Keep most device allocations available to the rest of replay: the budget is
+// a sixteenth of the device's allocation count, at most GMEM_IMPORT_MAX. A
+// window may fill small committed gaps so several live runs can share a slot.
+// Every live run without a window is copied to staging for every draw that
+// reads global memory. With 256 windows Ocarina of Time's Kokiri Forest left
+// about 1,060 small runs (60 MB) staged per draw, 99.98% of it unchanged from
+// the draw before; it needs about 920 windows to stage none. Open: with 2,048
+// windows the frame is a quarter faster, but the forest mist's one-frame
+// bright patches go from rare to most frames, so the limit stays at 256 until
+// that is explained (game note, "Global memory staged per draw").
 enum { GMEM_IMPORT_MIN = 4 << 20, GMEM_IMPORT_MAX = 256, GMEM_IMPORT_MAX_GAP = 64 << 10 };
 
 static void gmem_destroy_import(struct dm_m4_draw *d, const struct gmem_import *entry)

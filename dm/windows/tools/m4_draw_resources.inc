@@ -512,6 +512,20 @@ static int same_sample_backing(struct dm_m4_draw *d, struct draw_sample *sample,
 
 enum { SAMPLE_CACHE_BYTES = 512u * 1024u * 1024u, SAMPLE_INACTIVE_SLOTS = 4096 };
 
+// A cache smaller than what one frame samples cannot hold a frame: every
+// image is destroyed and remade before its next use, whatever the eviction
+// order. Ocarina of Time's Kokiri Forest samples about 3 GiB of images per
+// frame on N1X. The GPU shares system memory here, so size the limit from
+// physical memory: one sixteenth, at least the former fixed 512 MiB and at
+// most 4 GiB. Snapshots have the same limit again.
+static VkDeviceSize sample_cache_budget(void)
+{
+    MEMORYSTATUSEX memory = {.dwLength = sizeof memory};
+    if (!GlobalMemoryStatusEx(&memory)) return SAMPLE_CACHE_BYTES;
+    const VkDeviceSize share = memory.ullTotalPhys / 16u, limit = (VkDeviceSize)4 << 30;
+    return share < SAMPLE_CACHE_BYTES ? SAMPLE_CACHE_BYTES : share > limit ? limit : share;
+}
+
 static void remember_sample_backing(struct dm_m4_draw *d, struct draw_sample *sample,
                                     const struct dm_m4_draw_sample_upload *upload)
 {
@@ -519,8 +533,8 @@ static void remember_sample_backing(struct dm_m4_draw *d, struct draw_sample *sa
     size_t size = upload ? upload->layer_bytes * upload->layers : 0;
     // Active images may exceed the cache budget. Such images still draw;
     // they need fresh staging instead of a retained encoded snapshot.
-    if (sample->image.allocation_size > SAMPLE_CACHE_BYTES ||
-        size > SAMPLE_CACHE_BYTES - (d->sample_snapshot_bytes - sample->snapshot_size)) size = 0;
+    if (sample->image.allocation_size > d->sample_budget ||
+        size > d->sample_budget - (d->sample_snapshot_bytes - sample->snapshot_size)) size = 0;
     if (size != sample->snapshot_size) {
         d->sample_snapshot_bytes -= sample->snapshot_size;
         free(sample->snapshot);
@@ -551,17 +565,22 @@ static int sample_layout_equal(const struct dm_m4_draw_sample_layout *a, const s
 static int sample_backing_key_equal(const struct draw_sample_key *a, const struct draw_sample_key *b)
 {
     return a->address == b->address && a->generation == b->generation &&
-           (!a->generation || (a->kind == b->kind && a->shadow_writer == b->shadow_writer &&
+           (!a->generation || (a->kind == b->kind && a->shared_writer == b->shared_writer &&
+            a->shared_materializer == b->shared_materializer &&
             a->layer_bytes == b->layer_bytes && a->layer_stride == b->layer_stride &&
             sample_layout_equal(&a->layout, &b->layout)));
 }
 
+static int sample_key_shared(const struct draw_sample_key *key)
+{
+    return key->shared_writer || key->shared_materializer;
+}
+
 static uint32_t sample_hash(const struct draw_sample_key *key)
 {
-    // Shadow registrations of the same backing probe one cluster. Inactive
-    // entries still require an exact ID; only an active binding can alias.
+    // Sharing registrations of the same backing probe one cluster.
     uint64_t hash = key->address ^ key->generation ^ key->kind;
-    if (!key->shadow_writer) hash ^= (uint64_t)key->id << 32;
+    if (!sample_key_shared(key)) hash ^= (uint64_t)key->id << 32;
     hash ^= hash >> 33;
     hash *= UINT64_C(0xff51afd7ed558ccd);
     return (uint32_t)(hash ^ (hash >> 33));
@@ -646,17 +665,26 @@ static uint32_t find_sample(struct dm_m4_draw *d, const struct draw_sample_key *
 {
     const uint32_t mask = d->sample_lookup_capacity - 1u;
     uint32_t inactive = UINT32_MAX;
+    const int shared = sample_key_shared(key);
     for (uint32_t i = hash & mask; d->sample_lookup[i]; i = (i + 1u) & mask) {
         const uint32_t index = d->sample_lookup[i] - 1u;
         struct draw_sample *s = &d->samples[index];
         if (s->hash != hash || !sample_backing_key_equal(&s->key, key) || !sample_view_equal(&s->image, src))
             continue;
-        if (s->key.id == key->id) {
-            if (!key->shadow_writer || index < d->sample_count) return index;
-            inactive = index;
-        } else if (key->shadow_writer && index < d->sample_count &&
-                   (s->upload || same_sample_backing(d, s, src->upload))) {
-            // A pending writer would read the identical bytes at staging;
+        if (index >= d->sample_count) {
+            // One image per backing, whichever registration made it: the
+            // caller proves a retained image's contents before using it.
+            // An image this ID made wins, to keep its write-watch token.
+            if (s->key.id == key->id) {
+                if (!shared) return index;
+                inactive = index;
+            } else if (shared && inactive == UINT32_MAX) {
+                inactive = index;
+            }
+        } else if (s->key.id == key->id) {
+            return index;
+        } else if (shared && (s->upload || same_sample_backing(d, s, src->upload))) {
+            // A pending decoder would read the identical bytes at staging;
             // a previously uploaded image must still match its snapshot.
             m4_phase_sample_image(M4_SAMPLE_DEPTH_ALIAS_SHARED);
             return index;
@@ -684,11 +712,26 @@ static VkResult prepare_sample_lookup(struct dm_m4_draw *d, uint32_t need)
     return VK_SUCCESS;
 }
 
+// The slot order is not a use order: a hit swaps its slot with whatever
+// stood first among the inactive ones, and a miss that grows the table
+// moves the first inactive image to the tail. Trimming the tail therefore
+// destroyed images used by the previous draw and kept ones unused for many
+// frames. Choose by last use instead. The scan is bounded by
+// SAMPLE_INACTIVE_SLOTS and only runs when something must go.
+static uint32_t oldest_inactive_sample(const struct dm_m4_draw *d)
+{
+    uint32_t oldest = d->sample_slots - 1u;
+    for (uint32_t i = d->sample_count; i < d->sample_slots; ++i)
+        if (d->samples[i].used < d->samples[oldest].used) oldest = i;
+    return oldest;
+}
+
 static void trim_inactive_samples(struct dm_m4_draw *d)
 {
     while (d->sample_slots > d->sample_count &&
-           (d->sample_image_bytes > SAMPLE_CACHE_BYTES ||
+           (d->sample_image_bytes > d->sample_budget ||
             d->sample_slots - d->sample_count > SAMPLE_INACTIVE_SLOTS)) {
+        swap_sample_slots(d, oldest_inactive_sample(d), d->sample_slots - 1u);
         struct draw_sample *sample = &d->samples[--d->sample_slots];
         unindex_sample(d, sample);
         d->sample_image_bytes -= sample->image.allocation_size;
@@ -718,12 +761,17 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
                                     ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR || ci->anisotropyEnable))
         features |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     struct draw_sample_key key = {.address = (uintptr_t)src};
+    // The key names the storage and how it is read, not the descriptor table
+    // it was found through: any registration advances the whole table's
+    // generation, and a cached image is still the same bytes under the same
+    // layout. Its contents are proved by same_sample_backing, not by the key.
+    // A non-zero generation only marks the upload as checked.
     if (upload && upload->pool_generation && upload->id) key = (struct draw_sample_key){
-        .address = (uintptr_t)upload->encoded, .generation = upload->pool_generation, .id = upload->id,
+        .address = (uintptr_t)upload->encoded, .generation = 1, .id = upload->id,
         .kind = upload->kind, .layer_bytes = upload->layer_bytes, .layer_stride = upload->layer_stride,
         .layout = upload->layout,
-        .shadow_writer = upload->share_depth_backing &&
-            (src->format == VK_FORMAT_D16_UNORM || src->format == VK_FORMAT_D32_SFLOAT) ? upload->write_mip : NULL,
+        .shared_writer = upload->share_backing ? upload->write_mip : NULL,
+        .shared_materializer = upload->share_backing ? upload->materialize : NULL,
     };
     const uint32_t hash = sample_hash(&key);
     VkResult r = prepare_sample_lookup(d, d->sample_slots + 1u);
@@ -733,12 +781,13 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
         struct draw_sample *sample = &d->samples[i];
         if ((sample->image.features & features) != features)
             return failure(step, "cached draw image format lacks required optimal-tiling features", VK_ERROR_FORMAT_NOT_SUPPORTED);
-        if (i < d->sample_count) { *index = i; return VK_SUCCESS; }
+        if (i < d->sample_count) { sample->used = d->sample_clock; *index = i; return VK_SUCCESS; }
         struct draw_sample *next = &d->samples[d->sample_count];
         swap_sample_slots(d, d->sample_count, i);
         if (key.generation && same_sample_backing(d, next, upload)) {
             next->upload = NULL;
             next->pixels = NULL;
+            next->used = d->sample_clock;
             *index = d->sample_count++;
             return VK_SUCCESS;
         }
@@ -766,14 +815,14 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
                          d->samples[d->sample_count].resident;
     uint32_t slots = d->sample_slots;
     if (slots == d->sample_count || (preserve && slots - d->sample_count < SAMPLE_INACTIVE_SLOTS &&
-        d->sample_image_bytes < SAMPLE_CACHE_BYTES && d->sample_snapshot_bytes < SAMPLE_CACHE_BYTES))
+        d->sample_image_bytes < d->sample_budget && d->sample_snapshot_bytes < d->sample_budget))
         ++slots;
     void *samples = d->samples;
     r = grow_array(&samples, sizeof *d->samples, slots, &d->sample_capacity, 1);
     if (r != VK_SUCCESS) return failure(step, "grow staged sampled images", r);
     d->samples = samples;
+    uint32_t victim = !preserve ? d->sample_count : slots != d->sample_slots ? slots - 1u : oldest_inactive_sample(d);
     d->sample_slots = slots;
-    uint32_t victim = preserve ? slots - 1u : d->sample_count;
     const struct draw_image *old_image = &d->samples[victim].image;
     enum m4_sample_image_event event = M4_SAMPLE_IMAGE_EVENTS;
     if (!old_image->image) {
@@ -816,6 +865,7 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
     if (event != M4_SAMPLE_IMAGE_EVENTS) m4_phase_sample_image(event);
     sample->key = key;
     sample->hash = hash;
+    sample->used = d->sample_clock;
     sample->upload = upload;
     sample->pixels = pixels;
     index_sample(d, d->sample_count);

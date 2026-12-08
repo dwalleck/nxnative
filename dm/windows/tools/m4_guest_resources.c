@@ -1515,7 +1515,9 @@ static void defer_sample(struct preparation *p, struct staged_image *sample, con
         .layer_stride = view->view_stride ? view->view_stride : view->view_layer_bytes,
         .context = sample, .materialize = direct ? NULL : materialize_sample,
         .write_mip = direct ? write_sample_mip : NULL,
-        .share_depth_backing = direct && (kind & RYUJINX_SAMPLER_SHADOW) && is_depth(view->format),
+        // Both decoders read only the view copied above, which the draw
+        // cache's key and image shape cover.
+        .share_backing = 1,
     };
     sample->image.upload = &sample->upload;
 }

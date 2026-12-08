@@ -352,10 +352,14 @@ static VkResult get_pipeline(struct dm_m4_draw *d, const struct dm_m4_draw_info 
     if (r != VK_SUCCESS) return r;
     r = sampled_module(d, info->ts.shader, types[2], &key.task, step);
     if (r != VK_SUCCESS) return r;
-    struct draw_pipeline *candidate = &d->pipelines[0];
-    for (size_t i = 0; i < PIPELINE_CACHE_SIZE; ++i) {
-        struct draw_pipeline *entry = &d->pipelines[i];
-        if (entry->pipeline && entry->key.primary == key.primary && entry->key.ps == key.ps && entry->key.task == key.task &&
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    const uint64_t handles[] = {(uint64_t)key.primary, (uint64_t)key.ps, (uint64_t)key.task, key.count};
+    for (size_t i = 0; i < sizeof handles / sizeof *handles; ++i) hash = (hash ^ handles[i]) * UINT64_C(0x100000001b3);
+    for (uint32_t i = 0; i < key.count; ++i) hash = (hash ^ key.words[i]) * UINT64_C(0x100000001b3);
+    struct draw_pipeline *candidate = NULL;
+    for (uint32_t i = 0; i < d->pipeline_count; ++i) {
+        struct draw_pipeline *entry = d->pipelines[i];
+        if (entry->pipeline && entry->hash == hash && entry->key.primary == key.primary && entry->key.ps == key.ps && entry->key.task == key.task &&
             entry->key.primary_set == key.primary_set && entry->key.ps_set == key.ps_set &&
             entry->key.task_set == key.task_set && entry->key.count == key.count &&
             !memcmp(entry->key.words, key.words, key.count * sizeof *key.words)) {
@@ -363,7 +367,7 @@ static VkResult get_pipeline(struct dm_m4_draw *d, const struct dm_m4_draw_info 
             *out = entry;
             return VK_SUCCESS;
         }
-        if (!entry->pipeline || (candidate->pipeline && candidate->used > entry->used)) candidate = entry;
+        if (!candidate || (candidate->pipeline && (!entry->pipeline || candidate->used > entry->used))) candidate = entry;
     }
     r = check_shader(d, primary, step);
     if (r != VK_SUCCESS) return r;
@@ -375,6 +379,16 @@ static VkResult get_pipeline(struct dm_m4_draw *d, const struct dm_m4_draw_info 
         d->GetPhysicalDeviceFormatProperties(d->device->physical, v->pVertexAttributeDescriptions[i].format, &properties);
         if (!(properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))
             return failure(step, "draw vertex attribute format unavailable for vertex buffers", VK_ERROR_FORMAT_NOT_SUPPORTED);
+    }
+    // Take a new entry while there is room; otherwise the least recently used.
+    if ((!candidate || candidate->pipeline) && d->pipeline_count < PIPELINE_CACHE_SIZE) {
+        void *entries = d->pipelines;
+        r = grow_array(&entries, sizeof *d->pipelines, d->pipeline_count + 1u, &d->pipeline_capacity, 0);
+        if (r != VK_SUCCESS) return failure(step, "grow draw pipeline cache", r);
+        d->pipelines = entries;
+        candidate = calloc(1, sizeof *candidate);
+        if (!candidate) return failure(step, "allocate draw pipeline cache entry", VK_ERROR_OUT_OF_HOST_MEMORY);
+        d->pipelines[d->pipeline_count++] = candidate;
     }
     destroy_pipeline(d, candidate);
     const VkDescriptorSetLayout sets[] = {key.primary_set, key.ps_set, key.task_set};
@@ -427,6 +441,7 @@ static VkResult get_pipeline(struct dm_m4_draw *d, const struct dm_m4_draw_info 
     r = dm_m4_pipeline_create(d->device, &pipeline, &candidate->pipeline);
     if (r != VK_SUCCESS) return failure(step, "create staged dynamic-rendering graphics pipeline", r);
     memcpy(&candidate->key, &key, offsetof(struct pipeline_key, words) + key.count * sizeof *key.words);
+    candidate->hash = hash;
     candidate->used = ++d->serial;
     *out = candidate;
     return VK_SUCCESS;

@@ -727,7 +727,7 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         .pool_generation = 1, .id = 19, .kind = recipe.image.type, .layers = 2,
         .encoded = (const uint8_t *)&depth_layers, .encoded_size = sizeof depth_layers - sizeof(float),
         .layer_bytes = DEPTH_TEXELS * sizeof(float), .layer_stride = sizeof depth_layers[0],
-        .context = &shadow_source, .write_mip = draw_smoke_write_depth, .share_depth_backing = 1,
+        .context = &shadow_source, .write_mip = draw_smoke_write_depth, .share_backing = 1,
     }};
     struct draw_smoke_depth_upload shadow_alias = shadow_source;
     ++shadow_alias.upload.id;
@@ -904,6 +904,7 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         struct draw_smoke_depth_upload recycled = {.upload = shadow_source.upload};
         recycled.upload.id = shadow_alias.upload.id + 1;
         recycled.upload.context = &recycled;
+        recycled.upload.share_backing = 0; // a sharing registration would hit the retained image
         struct dm_m4_draw_sampled_image replacement = texture;
         replacement.upload = &recycled.upload;
         other[0].texture = other[1].texture = &replacement;
@@ -914,6 +915,21 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         if (memcmp(&rgba[2][8], initial_shadow, sizeof initial_shadow) || recycled.writes != 1 ||
             draw_smoke_sample_images != creates) {
             *step = "verify a compatible inactive sampled image is reuploaded for a new key without creation";
+            result = VK_ERROR_UNKNOWN;
+            goto done;
+        }
+        // Another registration of the same backing that may share takes
+        // the retained image: no decode and no new image.
+        struct draw_smoke_depth_upload joined = {.upload = shadow_source.upload};
+        joined.upload.id = shadow_alias.upload.id + 2;
+        joined.upload.context = &joined;
+        replacement.upload = &joined.upload;
+        zs[2][2] = 1.0f;
+        result = dm_m4_draw_submit(draw, &interleaved, step);
+        if (result != VK_SUCCESS) goto done;
+        if (memcmp(&rgba[2][8], initial_shadow, sizeof initial_shadow) || joined.writes ||
+            draw_smoke_sample_images != creates) {
+            *step = "verify a sharing registration reuses the image retained for its backing";
             result = VK_ERROR_UNKNOWN;
             goto done;
         }

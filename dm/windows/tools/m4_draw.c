@@ -218,7 +218,10 @@ void dm_m4_draw_support_init(struct dm_m4_shader_support *support)
         support->render_scale[i][0] = 1.0f;
 }
 
-enum { DRAW_MIPS = 32, PIPELINE_CACHE_SIZE = 8, PIPELINE_KEY_WORDS = 512 };
+// A frame can use hundreds of graphics pipelines: Ocarina of Time's Kokiri
+// Forest made about 300 a present with the former eight entries. Entries are
+// allocated one by one as they are needed, up to this many.
+enum { DRAW_MIPS = 32, PIPELINE_CACHE_SIZE = 4096, PIPELINE_KEY_WORDS = 512 };
 enum { COMPUTE_PIPELINE_CACHE_SIZE = 32 };
 enum { NUMERIC_VARIANT_CACHE_SIZE = 128 };
 static const VkImageUsageFlags rate_usage = VK_IMAGE_USAGE_SHADING_RATE_IMAGE_BIT_NV | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -256,7 +259,9 @@ struct draw_sample_key {
     uint32_t id, kind;
     size_t layer_bytes, layer_stride;
     struct dm_m4_draw_sample_layout layout;
-    const char *(*shadow_writer)(void *, uint32_t, struct dm_m4_draw_mutable_pixels);
+    // The decoder, when IDs of this backing may share an image; both NULL otherwise.
+    const char *(*shared_writer)(void *, uint32_t, struct dm_m4_draw_mutable_pixels);
+    const char *(*shared_materializer)(void *, const struct dm_m4_draw_pixels **);
 };
 
 struct draw_sample {
@@ -270,6 +275,7 @@ struct draw_sample {
     struct draw_sample_key key;
     uint32_t hash, bucket;
     int resident;
+    uint64_t used; // d->sample_clock when a draw last bound this image
     struct draw_transfer levels[DRAW_MIPS];
 };
 
@@ -313,7 +319,7 @@ struct draw_pipeline {
     struct pipeline_key key;
     VkPipelineLayout layout;
     VkPipeline pipeline;
-    uint64_t used;
+    uint64_t used, hash;
 };
 
 struct compute_pipeline {
@@ -459,6 +465,8 @@ struct dm_m4_draw {
     uint32_t *sample_lookup;
     uint32_t sample_lookup_capacity;
     VkDeviceSize sample_image_bytes;
+    uint64_t sample_clock; // advances once per draw or dispatch
+    VkDeviceSize sample_budget; // limit for cached image bytes, and separately for their snapshots
     size_t sample_snapshot_bytes;
     dm_m4_sample_watch sample_watch;
     struct draw_storage_image *storage_images;
@@ -471,7 +479,8 @@ struct dm_m4_draw {
     struct dm_m4_sample_type *numeric_types;
     uint32_t numeric_variant_count, numeric_type_capacity;
     struct compute_pipeline compute_pipelines[COMPUTE_PIPELINE_CACHE_SIZE];
-    struct draw_pipeline pipelines[PIPELINE_CACHE_SIZE];
+    struct draw_pipeline **pipelines; // stable entries; a destroyed one keeps its slot for reuse
+    uint32_t pipeline_count, pipeline_capacity;
     uint64_t serial;
 };
 
@@ -510,6 +519,7 @@ VkResult dm_m4_draw_create(struct dm_m4_draw **out, const struct dm_m4_device *d
     struct dm_m4_draw *d = calloc(1, sizeof *d);
     if (!d) return failure(step, "allocate draw context", VK_ERROR_OUT_OF_HOST_MEMORY);
     d->device = device;
+    d->sample_budget = sample_cache_budget();
     d->features = requirements->core;
     d->features.fullDrawIndexUint32 |= device->full_draw_index_uint32;
     d->draw_features = requirements->draw_features;
@@ -683,7 +693,11 @@ void dm_m4_draw_destroy(struct dm_m4_draw *d)
     if (d->gpu_time) d->DestroyQueryPool(vk, d->gpu_time, NULL);
     d16_release(d);
     if (d->descriptor_pool) d->DestroyDescriptorPool(vk, d->descriptor_pool, NULL);
-    for (size_t i = 0; i < PIPELINE_CACHE_SIZE; ++i) destroy_pipeline(d, &d->pipelines[i]);
+    for (uint32_t i = 0; i < d->pipeline_count; ++i) {
+        destroy_pipeline(d, d->pipelines[i]);
+        free(d->pipelines[i]);
+    }
+    free(d->pipelines);
     if (d->empty_set) d->DestroyDescriptorSetLayout(vk, d->empty_set, NULL);
     if (d->compute) {
         for (size_t i = 0; i < COMPUTE_PIPELINE_CACHE_SIZE; ++i) destroy_compute_pipeline(d, &d->compute_pipelines[i]);

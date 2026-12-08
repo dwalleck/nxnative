@@ -535,6 +535,7 @@ static VkResult prepare_bindings(struct dm_m4_draw *d, const struct dm_m4_draw_s
     if (r != VK_SUCCESS) return failure(step, "grow draw descriptor writes", r);
     d->writes = scratch;
     d->sample_count = 0;
+    ++d->sample_clock;
     d->storage_image_count = 0;
     d->sampler_count = 0;
     d->array_info_count = 0;

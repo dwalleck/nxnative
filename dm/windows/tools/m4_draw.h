@@ -127,10 +127,10 @@ struct dm_m4_draw_sample_upload {
     // Each mip is written once, in order, on a miss. The destination is tight:
     // all block rows and z slices of each layer, with no gaps between layers.
     const char *(*write_mip)(void *context, uint32_t mip, struct dm_m4_draw_mutable_pixels dst);
-    // A direct shadow decoder whose output depends only on the checked span,
-    // layout and image view. Different registrations may then share one active
-    // read-only upload. Never infer this for arbitrary callback contexts.
-    int share_depth_backing;
+    // The decoder's output depends only on the checked span, kind, layout
+    // and image view. Different registrations (IDs) of that storage may then
+    // share one cached image. Never infer this for arbitrary callback contexts.
+    int share_backing;
 };
 
 struct dm_m4_draw_sampled_image {

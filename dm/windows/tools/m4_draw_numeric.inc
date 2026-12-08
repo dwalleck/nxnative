@@ -25,8 +25,8 @@ static void evict_numeric_variant(struct dm_m4_draw *d, struct numeric_variant *
 {
     const VkShaderModule module = variant->module;
     // Submits are fenced. Remove pipeline keys before Vulkan can reuse this handle.
-    for (size_t i = 0; i < PIPELINE_CACHE_SIZE; ++i) {
-        struct draw_pipeline *p = &d->pipelines[i];
+    for (uint32_t i = 0; i < d->pipeline_count; ++i) {
+        struct draw_pipeline *p = d->pipelines[i];
         if (p->pipeline && (p->key.primary == module || p->key.ps == module || p->key.task == module))
             destroy_pipeline(d, p);
     }
