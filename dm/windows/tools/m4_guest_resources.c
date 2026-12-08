@@ -1,4 +1,5 @@
 #include "m4_guest_resources.h"
+#include "m2_texture_watch.h"
 #include "m4_replay.h"
 #include "../../gfx/tex/nvn_deswizzle.h"
 #include "m4_phase.h"
@@ -38,9 +39,9 @@ struct attachment_layout {
 
 struct dm_m4_retained_attachment {
     struct attachment_layout layout;
-    size_t capacity, snapshot_size;
-    uint64_t token;
     int reusable;
+    size_t capacity, snapshot_size;
+    uint64_t token, watch_token;
     // Tightly packed linear pixels start after the header. Small attachments
     // also have an encoded snapshot at the end; streams retain only pixels.
 };
@@ -53,14 +54,13 @@ enum {
 };
 static_assert(RESOURCE_HEADER >= sizeof(struct dm_m4_resource_chunk), "shared resource allocation header");
 
-enum snapshot_match { SNAPSHOT_UNCHECKED, SNAPSHOT_MATCH, SNAPSHOT_DIFFERS };
-
 struct attachment_candidate {
     struct dm_m4_retained_attachment *entry;
-    size_t encoded_size;
-    uint64_t output_token;
-    enum snapshot_match match;
-    uint32_t stream_gobs, stream_block_rows;
+    size_t encoded_size, band_watch_size;
+    uint64_t output_token, watch_baseline;
+    int matches;
+    uint32_t gobs, block_rows;
+    int stream;
 };
 
 struct dm_m4_resource_writeback {
@@ -807,6 +807,8 @@ static const char *mip_planes(struct preparation *p, const struct texture_view *
 // Small slots retain both byte representations; oversized streams can use
 // the shared budget for just the linear attachment rows.
 enum { ATTACHMENT_SLOT_BYTES = 224u * 1024u * 1024u, ATTACHMENT_CACHE_BYTES = 384u * 1024u * 1024u };
+// Avoid querying page history when the full mover is already cheap.
+enum { ATTACHMENT_WATCH_MIN_BYTES = 4u * 1024u * 1024u };
 
 static uint64_t next_attachment_token(void) {
     // Different queue workspaces can use the same backend. Never wrap, even
@@ -866,7 +868,7 @@ static struct dm_m4_retained_attachment *retain_attachment(struct dm_m4_guest_re
     return entry;
 }
 
-enum attachment_move { ATTACHMENT_LOAD, ATTACHMENT_REFRESH, ATTACHMENT_STORE };
+enum attachment_move { ATTACHMENT_LOAD, ATTACHMENT_REFRESH, ATTACHMENT_STORE, ATTACHMENT_STORE_SNAPSHOT };
 
 static FORCEINLINE void attachment_gob_pair(uint8_t *dst, uint8x16_t first, uint8x16_t second) {
     const uint8x16x2_t pair = {{first, second}};
@@ -878,12 +880,21 @@ static FORCEINLINE uint8x16_t attachment_gob_diff(const uint8_t *dst, uint8x16_t
     return vorrq_u8(veorq_u8(old.val[0], first), veorq_u8(old.val[1], second));
 }
 
+static FORCEINLINE void store_attachment_gob_quad(uint8_t *gob, uint8x16x2_t a, uint8x16x2_t b,
+                                                 uint8x16x2_t c, uint8x16x2_t d, size_t x16, size_t y2) {
+    attachment_gob_pair(gob, a.val[0], b.val[0]);
+    attachment_gob_pair(gob + x16, a.val[1], b.val[1]);
+    attachment_gob_pair(gob + y2, c.val[0], d.val[0]);
+    attachment_gob_pair(gob + y2 + x16, c.val[1], d.val[1]);
+}
+
 // A 32-byte by four-row quadrant is contiguous in either GOB order. Each
 // adjacent pair of vectors belongs to one column of two adjacent linear rows.
 static FORCEINLINE int move_attachment_gob_quad(uint8_t *gob, uint8_t *linear, size_t pitch,
-                                               size_t x16, size_t y2, enum attachment_move move) {
+                                               size_t x16, size_t y2, enum attachment_move move,
+                                               uint8_t *snapshot) {
     uint8_t *r0 = linear, *r1 = r0 + pitch, *r2 = r1 + pitch, *r3 = r2 + pitch;
-    if (move != ATTACHMENT_STORE) {
+    if (move == ATTACHMENT_LOAD || move == ATTACHMENT_REFRESH) {
         const uint8x16x2_t a = vld1q_u8_x2(gob), b = vld1q_u8_x2(gob + x16);
         const uint8x16x2_t c = vld1q_u8_x2(gob + y2), d = vld1q_u8_x2(gob + y2 + x16);
         if (move == ATTACHMENT_REFRESH) {
@@ -902,6 +913,13 @@ static FORCEINLINE int move_attachment_gob_quad(uint8_t *gob, uint8_t *linear, s
     }
     const uint8x16x2_t a = vld1q_u8_x2(r0), b = vld1q_u8_x2(r1);
     const uint8x16x2_t c = vld1q_u8_x2(r2), d = vld1q_u8_x2(r3);
+    // A whole-plane fallback must publish the output, not an encoded copy
+    // reread from guest storage where a later writer may already have won.
+    if (move == ATTACHMENT_STORE_SNAPSHOT) {
+        store_attachment_gob_quad(gob, a, b, c, d, x16, y2);
+        store_attachment_gob_quad(snapshot, a, b, c, d, x16, y2);
+        return 0;
+    }
     const uint8x16_t top = vorrq_u8(attachment_gob_diff(gob, a.val[0], b.val[0]),
                                    attachment_gob_diff(gob + x16, a.val[1], b.val[1]));
     const uint8x16_t bottom = vorrq_u8(attachment_gob_diff(gob + y2, c.val[0], d.val[0]),
@@ -909,39 +927,43 @@ static FORCEINLINE int move_attachment_gob_quad(uint8_t *gob, uint8_t *linear, s
     // Reuse the source vectors for a changed quadrant. Equal quadrants never
     // take write ownership or dirty the guest bytes.
     if (!vmaxvq_u8(vorrq_u8(top, bottom))) return 0;
-    attachment_gob_pair(gob, a.val[0], b.val[0]);
-    attachment_gob_pair(gob + x16, a.val[1], b.val[1]);
-    attachment_gob_pair(gob + y2, c.val[0], d.val[0]);
-    attachment_gob_pair(gob + y2 + x16, c.val[1], d.val[1]);
+    store_attachment_gob_quad(gob, a, b, c, d, x16, y2);
+    if (snapshot) store_attachment_gob_quad(snapshot, a, b, c, d, x16, y2);
     return 0;
 }
 
 // Only complete, single-slice GOBs. Walk one eight-row band at a time, then
 // skip the other columns when advancing to the next block row.
 static FORCEINLINE int move_attachment_gobs(uint8_t *gob, uint8_t *linear, size_t pitch,
-                                           uint32_t rows, uint32_t gobs, uint32_t block_rows,
-                                           int order, enum attachment_move move) {
+                                           uint32_t first, uint32_t end, uint32_t gobs, uint32_t block_rows,
+                                           int order, enum attachment_move move, uint8_t *snapshot) {
     const size_t x16 = (size_t)nvn_bl_offset(16, 0, 0, 64, 8, 0, 0, order);
     const size_t y2 = (size_t)nvn_bl_offset(0, 2, 0, 64, 8, 0, 0, order);
     const size_t block = (size_t)block_rows * 64u, jump = (gobs - 1u) * block + 512u;
+    // The first band may be partway through a block row. The block-row
+    // stride counts padded columns, but the x loop visits only live GOBs.
+    size_t band = (size_t)(first / block_rows) * gobs * block + (first & (block_rows - 1u)) * 64u;
     int changed = 0;
-    for (uint32_t y = 0; y < rows; y += 8) {
+    for (uint32_t y = first; y < end; y += 8) {
         size_t column = 0;
         uint8_t *row = linear + (size_t)y * pitch;
         for (size_t x = 0; x < pitch; x += 64, column += block) {
-            uint8_t *tile = gob + column, *at = row + x;
-            changed |= move_attachment_gob_quad(tile,       at,                  pitch, x16, y2, move);
-            changed |= move_attachment_gob_quad(tile + 128, at + 4 * pitch,      pitch, x16, y2, move);
-            changed |= move_attachment_gob_quad(tile + 256, at + 32,             pitch, x16, y2, move);
-            changed |= move_attachment_gob_quad(tile + 384, at + 4 * pitch + 32, pitch, x16, y2, move);
+            const size_t offset = band + column;
+            uint8_t *tile = gob + offset, *at = row + x;
+            uint8_t *saved = snapshot ? snapshot + offset : NULL;
+            changed |= move_attachment_gob_quad(tile,       at,             pitch, x16, y2, move, saved);
+            changed |= move_attachment_gob_quad(tile + 128, at + 4 * pitch, pitch, x16, y2, move, saved ? saved + 128 : NULL);
+            changed |= move_attachment_gob_quad(tile + 256, at + 32,        pitch, x16, y2, move, saved ? saved + 256 : NULL);
+            changed |= move_attachment_gob_quad(tile + 384, at + 4 * pitch + 32, pitch, x16, y2, move, saved ? saved + 384 : NULL);
         }
-        if (y + 8 < rows) gob += ((y + 8) & (block_rows - 1u)) ? 512u : jump;
+        band += ((y + 8) & (block_rows - 1u)) ? 512u : jump;
     }
     return changed;
 }
 
 static const char *attachment_pixels(struct preparation *p, const struct texture_view *view, unsigned target,
-                                     struct dm_m4_draw_pixels *pixels, struct attachment_candidate *candidate) {
+                                     int allow_bands, struct dm_m4_draw_pixels *pixels,
+                                     struct attachment_candidate *candidate) {
     if (view->pitch || view->view_stride || view->desc.target == NVN_TEXTURE_TARGET_3D)
         return mip_planes(p, view, 0, pixels);
 
@@ -962,7 +984,8 @@ static const char *attachment_pixels(struct preparation *p, const struct texture
     const uint64_t encoded = (uint64_t)gobs * ((rows + block_rows - 1u) / block_rows) * (64u * block_rows);
     const uint64_t linear = (uint64_t)row_bytes * rows;
     const int oversized = RESOURCE_HEADER + encoded + linear > ATTACHMENT_SLOT_BYTES;
-    const int stream = oversized && !(row_bytes & 63u) && !(rows & 7u);
+    const int whole_gobs = !(row_bytes & 63u) && !(rows & 7u);
+    const int stream = oversized && whole_gobs;
     if (encoded > view->view_layer_bytes || (oversized && !stream))
         return mip_planes(p, view, 0, pixels);
 
@@ -983,7 +1006,10 @@ static const char *attachment_pixels(struct preparation *p, const struct texture
     // Submission can mutate these borrowed pixels and then fail. Only a
     // successful writeback may republish a token for the staging entry.
     if (staging) staging->reusable = 0;
-    if (!entry && !stream) return mip_planes(p, view, 0, pixels);
+    const int bands = allow_bands && whole_gobs && rows > 8u;
+    const int watch = (entry || bands) && linear >= ATTACHMENT_WATCH_MIN_BYTES &&
+        !(p->gmem & 2u) && m4_phase_target_diff();
+    if (!entry && !stream && !watch) return mip_planes(p, view, 0, pixels);
 
     uint8_t *data = staging && staging->capacity >= linear ?
         attachment_data(staging) : take(workspace, (size_t)linear);
@@ -994,27 +1020,61 @@ static const char *attachment_pixels(struct preparation *p, const struct texture
     uint8_t *guest = (uint8_t *)view->storage + view->view_offset;
     const int compare = entry && reusable && entry->snapshot_size == snapshot_size &&
         attachment_layout_equal(&layout, &entry->layout);
-    enum snapshot_match match = SNAPSHOT_DIFFERS;
+    size_t dirty_first = 0, dirty_end = (size_t)encoded;
+    if (watch) {
+        // This baseline must precede either a guest load or a comparison that
+        // makes previously retained pixels equivalent to the current guest.
+        candidate->watch_baseline = dm_texture_watch_bounds(guest, (size_t)encoded,
+            compare ? entry->watch_token : 0, &dirty_first, &dirty_end);
+        if (bands) candidate->band_watch_size = (size_t)encoded;
+    }
+    if (stream || (allow_bands && whole_gobs)) {
+        candidate->gobs = gobs;
+        candidate->block_rows = block_rows;
+    }
+    candidate->stream = stream;
+    int matches = 0;
     if (stream) {
         const int order = nvn_gob_order(&view->desc);
         if (compare) {
-            if (!move_attachment_gobs(guest, data, row_bytes, rows, gobs, block_rows, order, ATTACHMENT_REFRESH))
-                match = SNAPSHOT_MATCH;
+            // One encoded block row contains all the GOB columns (including
+            // padding) for block_rows linear rows. Visit only intersecting rows.
+            uint32_t first = 0, end = rows;
+            if (!dirty_end) end = 0;
+            else if (dirty_first || dirty_end != encoded) {
+                const size_t block_bytes = (size_t)gobs * 64u * block_rows;
+                first = (uint32_t)(dirty_first / block_bytes) * block_rows;
+                end = min(rows, (uint32_t)((dirty_end - 1) / block_bytes + 1) * block_rows);
+            }
+            if (end - first < rows)
+                m4_phase_bytes(M4_BYTES_ATTACHMENT_VALIDATION_SKIPPED, (uint64_t)(rows - (end - first)) * row_bytes);
+            matches = first == end ||
+                !move_attachment_gobs(guest, data, row_bytes, first, end, gobs, block_rows, order, ATTACHMENT_REFRESH, NULL);
         } else {
-            move_attachment_gobs(guest, data, row_bytes, rows, gobs, block_rows, order, ATTACHMENT_LOAD);
+            move_attachment_gobs(guest, data, row_bytes, 0, rows, gobs, block_rows, order, ATTACHMENT_LOAD, NULL);
         }
-        candidate->stream_gobs = gobs;
-        candidate->stream_block_rows = block_rows;
     } else {
-        if (entry->snapshot_size != snapshot_size) entry->snapshot_size = 0;
-        if (entry->snapshot_size) {
-            match = !compare ? SNAPSHOT_UNCHECKED :
-                m4_bytes_equal(attachment_snapshot(entry, snapshot_size), guest, snapshot_size) ?
-                SNAPSHOT_MATCH : SNAPSHOT_DIFFERS;
+        uint8_t *snapshot = entry ? attachment_snapshot(entry, snapshot_size) : NULL;
+        if (compare) {
+            const size_t dirty_bytes = dirty_end - dirty_first;
+            if (dirty_bytes < snapshot_size)
+                m4_phase_bytes(M4_BYTES_ATTACHMENT_VALIDATION_SKIPPED, snapshot_size - dirty_bytes);
+            matches = !dirty_bytes ||
+                m4_bytes_equal(snapshot + dirty_first, guest + dirty_first, dirty_bytes);
         }
-        if (match != SNAPSHOT_MATCH) {
+        if (!matches) {
+            const void *src = view->storage;
+            uint64_t src_at = 0;
+            if (snapshot) {
+                // Decode from the same bytes we retain. When the old snapshot
+                // is comparable, the pre-load watch proves its other bytes
+                // still describe guest storage.
+                memcpy(snapshot + dirty_first, guest + dirty_first, dirty_end - dirty_first);
+                src = snapshot;
+                src_at = view->view_offset;
+            }
             const uint64_t phase_start = m4_phase_ticks();
-            const int failed = nvn_deswizzle(&view->desc, view->level, view->layer, view->storage, data, row_bytes);
+            const int failed = nvn_deswizzle_from(&view->desc, view->level, view->layer, src, src_at, data, row_bytes);
             m4_phase_add(M4_PHASE_DESWIZZLE, phase_start);
             m4_phase_bytes(M4_BYTES_DESWIZZLE, (uint64_t)rows * row_bytes);
             if (failed)
@@ -1025,7 +1085,7 @@ static const char *attachment_pixels(struct preparation *p, const struct texture
         entry->layout = layout;
         candidate->entry = entry;
         candidate->encoded_size = snapshot_size;
-        candidate->match = match;
+        candidate->matches = matches;
     }
     *pixels = (struct dm_m4_draw_pixels){data, (size_t)linear, row_bytes};
     return NULL;
@@ -1102,19 +1162,29 @@ static const char *attachment(struct preparation *p, const struct dm_m4_draw_tex
     VkFormat format = dm_m4_nvn_attachment_format((NVNformat)view.format);
     if (format == VK_FORMAT_UNDEFINED || (target == WRITEBACK_DEPTH_STENCIL) != is_depth(view.format))
         return "NVN draw resources: unsupported color or depth render attachment format";
+    const int packed = format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const int depth24 = format == VK_FORMAT_X8_D24_UNORM_PACK32 || format == VK_FORMAT_D24_UNORM_S8_UINT;
+    int allow_bands = !packed && !depth24 && format != VK_FORMAT_S8_UINT;
+    switch (format) {
+    case VK_FORMAT_B5G6R5_UNORM_PACK16: case VK_FORMAT_R5G6B5_UNORM_PACK16:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        allow_bands = 0;
+        break;
+    default: break;
+    }
     struct dm_m4_draw_pixels pixels;
     struct attachment_candidate candidate = {0};
-    if ((err = attachment_pixels(p, &view, target, &pixels, &candidate))) return err;
+    if ((err = attachment_pixels(p, &view, target, allow_bands, &pixels, &candidate))) return err;
     *out = (struct dm_m4_draw_attachment){.format = format,
         .width = (view.width + view.bw - 1) / view.bw, .height = (view.height + view.bh - 1) / view.bh,
         .pixels = {(void *)pixels.data, pixels.size, pixels.row_pitch}};
     if (candidate.entry) {
-        if (candidate.match == SNAPSHOT_MATCH) out->input_token = candidate.entry->token;
+        if (candidate.matches) out->input_token = candidate.entry->token;
         out->output_token = candidate.output_token = next_attachment_token();
     }
 
-    const int packed = format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
-    const int depth24 = format == VK_FORMAT_X8_D24_UNORM_PACK32 || format == VK_FORMAT_D24_UNORM_S8_UINT;
     if (view.pitch && !packed && !depth24) return NULL; // backend copies rows directly; padding is untouched
     struct dm_m4_resource_writeback *writeback = take(p->workspace, sizeof(*writeback));
     if (!writeback) return allocation_failed;
@@ -1445,6 +1515,7 @@ static void defer_sample(struct preparation *p, struct staged_image *sample, con
         .layer_stride = view->view_stride ? view->view_stride : view->view_layer_bytes,
         .context = sample, .materialize = direct ? NULL : materialize_sample,
         .write_mip = direct ? write_sample_mip : NULL,
+        .share_depth_backing = direct && (kind & RYUJINX_SAMPLER_SHADOW) && is_depth(view->format),
     };
     sample->image.upload = &sample->upload;
 }
@@ -2045,13 +2116,43 @@ static VkImageAspectFlags writeback_aspects(const struct dm_m4_resource_writebac
     return (writes->colors & (1u << (w->target - WRITEBACK_COLOR0))) ? VK_IMAGE_ASPECT_COLOR_BIT : 0;
 }
 
+static int writeback_attachment_bands(struct dm_m4_resource_writeback *w,
+                                      const struct dm_m4_draw_attachment_writes *writes, VkImageAspectFlags aspects) {
+    struct attachment_candidate *c = &w->candidate;
+    if (!c->watch_baseline || !c->band_watch_size) return 0;
+    if (w->target == WRITEBACK_DEPTH_STENCIL && aspects != VK_IMAGE_ASPECT_DEPTH_BIT) return 0;
+    const struct dm_m4_draw_rows rows = w->target == WRITEBACK_DEPTH_STENCIL ?
+        writes->depth_rows : writes->color_rows[w->target - WRITEBACK_COLOR0];
+    const struct texture_view *view = &w->view;
+    const uint32_t total = (view->height + view->bh - 1) / view->bh;
+    if (!rows.end || rows.first >= rows.end || rows.end > total) return 0;
+    const uint32_t first = rows.first & ~7u, end = (rows.end + 7u) & ~7u;
+    if (!first && end == total) return 0;
+
+    // A fenced linear comparison only covers the draw, not any guest writes
+    // between staging and submission completion. If the exact span cannot
+    // be proven clean, retain the original whole-plane writeback semantics.
+    uint8_t *guest = (uint8_t *)view->storage + view->view_offset;
+    int clean;
+    if (!dm_texture_watch(guest, c->band_watch_size, c->watch_baseline, &clean) || !clean) return 0;
+
+    // The snapshot was the staged input and the span stayed clean.
+    // Mirror changed quadrants so publishing it needs no scan.
+    uint8_t *snapshot = c->encoded_size ? attachment_snapshot(c->entry, c->encoded_size) : NULL;
+    move_attachment_gobs(guest, w->pixels, w->row_pitch, first, end, c->gobs, c->block_rows,
+                         nvn_gob_order(&view->desc), ATTACHMENT_STORE, snapshot);
+    m4_phase_bytes(M4_BYTES_WRITEBACK_SKIPPED, (uint64_t)(total - (end - first)) * w->row_pitch);
+    return 1;
+}
+
 const char *dm_m4_guest_resources_writeback(struct dm_m4_guest_resources *workspace,
                                            const struct dm_m4_draw_attachment_writes *writes) {
-    for (const struct dm_m4_resource_writeback *w = workspace->writeback; w; w = w->next) {
+    for (struct dm_m4_resource_writeback *w = workspace->writeback; w; w = w->next) {
         const VkImageAspectFlags aspects = writeback_aspects(w, writes);
         if (!aspects) continue;
         const struct texture_view *view = &w->view;
         m4_phase_bytes(M4_BYTES_WRITEBACK, (uint64_t)view->width * view->height * view->bpb);
+        if (writeback_attachment_bands(w, writes, aspects)) continue;
         if (w->depth) {
             // The packed rows still hold the pre-draw bytes of the other plane and texel padding.
             const int depth24 = view->format == NVN_FORMAT_DEPTH24 || view->format == NVN_FORMAT_DEPTH24_STENCIL8;
@@ -2065,37 +2166,40 @@ const char *dm_m4_guest_resources_writeback(struct dm_m4_guest_resources *worksp
                 }
             }
         }
-        if (w->candidate.stream_gobs) {
-            move_attachment_gobs((uint8_t *)view->storage + view->view_offset, w->pixels, w->row_pitch,
-                                 (view->height + view->bh - 1) / view->bh, w->candidate.stream_gobs,
-                                 w->candidate.stream_block_rows, nvn_gob_order(&view->desc), ATTACHMENT_STORE);
+        struct attachment_candidate *c = &w->candidate;
+        uint8_t *guest = (uint8_t *)view->storage + view->view_offset;
+        const uint32_t rows = (view->height + view->bh - 1) / view->bh;
+        if (c->stream) {
+            move_attachment_gobs(guest, w->pixels, w->row_pitch, 0, rows, c->gobs, c->block_rows,
+                                 nvn_gob_order(&view->desc), ATTACHMENT_STORE, NULL);
             continue;
         }
-        if (!view->pitch && (view->depth ?
-            nvn_swizzle(&view->desc, view->level, view->layer, w->pixels, w->row_pitch, view->storage) :
-            nvn_swizzle_slice(&view->desc, view->level, view->layer, view->slice, w->pixels, w->row_pitch, view->storage))) {
+        if (c->encoded_size && c->gobs) {
+            move_attachment_gobs(guest, w->pixels, w->row_pitch, 0, rows, c->gobs, c->block_rows,
+                                 nvn_gob_order(&view->desc), ATTACHMENT_STORE_SNAPSHOT,
+                                 attachment_snapshot(c->entry, c->encoded_size));
+            continue;
+        }
+        if (!view->pitch && nvn_swizzle_changed(&view->desc, view->level, view->layer,
+                view->slice, view->depth ? view->depth : 1, w->pixels, w->row_pitch, view->storage)) {
             workspace->writeback = NULL;
             return "NVN draw resources: failed to reswizzle Vulkan output to guest storage";
         }
+        // The generic encoder does not mirror an encoded snapshot. Leave the
+        // slot invalid rather than recapture guest bytes that could differ
+        // from the linear output (and the GPU token naming that output).
+        c->entry = NULL;
     }
-    // Publish nothing on a partial writeback. No preparation or failed
+    // Publish nothing if any writeback failed. No preparation or failed
     // submission can turn the retained bytes into a proof of reuse.
     for (const struct dm_m4_resource_writeback *w = workspace->writeback; w; w = w->next) {
         const struct attachment_candidate *c = &w->candidate;
         struct dm_m4_retained_attachment *entry = c->entry;
         if (!entry) continue;
-        const int written = writeback_aspects(w, writes) != 0;
-        // A retained stream's linear rows already describe the guest bytes:
-        // the first loop committed the written planes, and other bytes stayed live.
-        if (c->encoded_size && (written || c->match != SNAPSHOT_MATCH)) {
-            uint8_t *snapshot = attachment_snapshot(entry, c->encoded_size);
-            const uint8_t *guest = (const uint8_t *)w->view.storage + w->view.view_offset;
-            if (entry->snapshot_size != c->encoded_size ||
-                (!written && c->match == SNAPSHOT_DIFFERS) || !m4_bytes_equal(snapshot, guest, c->encoded_size)) {
-                memcpy(snapshot, guest, c->encoded_size);
-                entry->snapshot_size = c->encoded_size;
-            }
-        }
+        entry->snapshot_size = c->encoded_size;
+        // Publish the observation from before staging, never a later reset:
+        // both draw stores and intervening CPU writes must remain visible.
+        entry->watch_token = c->watch_baseline;
         entry->token = c->output_token;
         entry->reusable = 1;
     }

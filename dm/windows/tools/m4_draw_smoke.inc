@@ -268,6 +268,148 @@ static const char *checked_smoke_materialize(void *context, const struct dm_m4_d
     return NULL;
 }
 
+struct draw_smoke_depth_upload {
+    struct dm_m4_draw_sample_upload upload;
+    unsigned writes;
+};
+
+// The fixture owns this strided array and advances its version on every
+// store. Other encoded sources in the same draw must still compare bytes.
+static const void *smoke_depth_base;
+static size_t smoke_depth_size;
+static uint64_t smoke_depth_version;
+static unsigned smoke_depth_hits;
+static uint64_t smoke_depth_watch(const void *ptr, size_t len, uint64_t prior, int *clean)
+{
+    const uint64_t version = ptr == smoke_depth_base && len == smoke_depth_size ? smoke_depth_version : 0;
+    *clean = version && prior == version;
+    smoke_depth_hits += *clean;
+    return version;
+}
+
+static const char *draw_smoke_write_depth(void *context, uint32_t mip, struct dm_m4_draw_mutable_pixels dst)
+{
+    struct draw_smoke_depth_upload *depth = context;
+    const struct dm_m4_draw_sample_upload *src = &depth->upload;
+    const size_t layer_bytes = dst.size / src->layers;
+    if (mip || dst.row_pitch != sizeof(float) || dst.size % src->layers || layer_bytes > src->layer_bytes)
+        return "unexpected staged shadow depth shape";
+    ++depth->writes;
+    for (uint32_t layer = 0; layer < src->layers; ++layer)
+        memcpy((uint8_t *)dst.data + layer * layer_bytes, src->encoded + layer * src->layer_stride, layer_bytes);
+    return NULL;
+}
+
+static int no_attachment_writes(const struct dm_m4_draw_attachment_writes *writes)
+{
+    if (writes->colors || writes->depth_stencil || writes->depth_rows.first || writes->depth_rows.end) return 0;
+    for (unsigned i = 0; i < DM_M4_NVN_COLOR_TARGETS; ++i)
+        if (writes->color_rows[i].first || writes->color_rows[i].end) return 0;
+    return 1;
+}
+
+static VkResult tight_attachment_rows_smoke(struct dm_m4_draw *draw, const struct dm_m4_draw_info *base,
+                                             unsigned slot, const uint8_t expected_color[4], const char **step)
+{
+    enum { WIDTH = 384, HEIGHT = 8, X = 2, Y = 3 };
+    uint64_t pixels[HEIGHT][WIDTH / 2];
+    memset(pixels, 0x72, sizeof pixels);
+    struct dm_m4_draw_attachment_writes writes;
+    struct dm_m4_draw_info info = *base;
+    info.attachment_writes = &writes;
+    info.samples_passed = NULL;
+    info.depth = (struct dm_m4_draw_attachment){0};
+    info.pipeline.depth_stencil = NULL;
+    info.colors[slot].width = WIDTH;
+    info.colors[slot].pixels = (struct dm_m4_draw_mutable_pixels){pixels, sizeof pixels, 0};
+    info.scissor = (VkRect2D){{X, Y}, {1, 1}};
+
+    VkResult result = dm_m4_draw_submit(draw, &info, step);
+    if (result != VK_SUCCESS) return result;
+    *step = "verify a tight color download rounds dirty bytes out to linear rows";
+    // The one changed pixel is in the middle 4096-byte chunk, which
+    // straddles rows 2 through 5 of the 1536-byte linear layout.
+    const struct dm_m4_draw_rows rows = writes.color_rows[slot];
+    if (writes.colors != (1u << slot) || writes.depth_stencil || rows.first != 2 || rows.end != 6)
+        return VK_ERROR_UNKNOWN;
+    const uint8_t untouched[] = {0x72, 0x72, 0x72, 0x72};
+    for (unsigned y = 0; y < HEIGHT; ++y)
+        for (unsigned x = 0; x < WIDTH; ++x)
+            if (memcmp((const uint8_t *)pixels[y] + 4 * x, x == X && y == Y ? expected_color : untouched, 4))
+                return VK_ERROR_UNKNOWN;
+    const struct dm_m4_draw_attachment_writes dirty = writes;
+
+    result = dm_m4_draw_submit(draw, &info, step);
+    if (result != VK_SUCCESS) return result;
+    *step = "verify a same-value tight draw clears attachment bounds";
+    if (!no_attachment_writes(&writes)) return VK_ERROR_UNKNOWN;
+
+    // A query result aliases an earlier row. Its update precedes the color
+    // download, so the existing alias fallback must copy and report all rows.
+    memset((uint8_t *)pixels[Y] + 4 * X, 0x72, 4);
+    const uint64_t before = pixels[0][0];
+    info.samples_passed = &pixels[0][0];
+    result = dm_m4_draw_submit(draw, &info, step);
+    if (result != VK_SUCCESS) return result;
+    *step = "verify download alias fallback leaves no partial color bounds";
+    if (writes.colors != (1u << slot) || writes.color_rows[slot].end || pixels[0][0] != before ||
+        memcmp((uint8_t *)pixels[Y] + 4 * X, expected_color, 4))
+        return VK_ERROR_UNKNOWN;
+
+    writes = dirty;
+    info.extent.width = 0;
+    result = dm_m4_draw_submit(draw, &info, step);
+    if (result == VK_ERROR_FEATURE_NOT_PRESENT && no_attachment_writes(&writes)) {
+        *step = NULL;
+        return VK_SUCCESS;
+    }
+    if (result != VK_ERROR_FEATURE_NOT_PRESENT && result != VK_SUCCESS) return result;
+    *step = "verify a rejected draw clears attachment bounds";
+    return VK_ERROR_UNKNOWN;
+}
+
+static VkResult large_attachment_rows_smoke(struct dm_m4_draw *draw, const struct dm_m4_draw_info *base,
+                                            unsigned slot, const uint8_t expected[4], const char **step)
+{
+    // The final 4 KiB chunk contains just one pixel. Also exercise both
+    // ends of the coarse search with a change in the middle of the plane.
+    enum { SIDE = 1025, BYTES = 4 * SIDE * SIDE };
+    uint8_t *pixels = malloc(BYTES);
+    if (!pixels) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memset(pixels, 0x72, BYTES);
+    struct dm_m4_draw_attachment_writes writes;
+    struct dm_m4_draw_info info = *base;
+    info.attachment_writes = &writes;
+    info.samples_passed = NULL;
+    info.colors[0] = (struct dm_m4_draw_attachment){0};
+    info.depth = (struct dm_m4_draw_attachment){0};
+    info.pipeline.depth_stencil = NULL;
+    info.extent = (VkExtent2D){SIDE, SIDE};
+    info.colors[slot].width = info.colors[slot].height = SIDE;
+    info.colors[slot].pixels = (struct dm_m4_draw_mutable_pixels){pixels, BYTES, 0};
+    VkResult result;
+    for (unsigned i = 0; i < 3; ++i) {
+        const int x = i ? 514 : SIDE - 1, y = i ? 512 : SIDE - 1;
+        info.viewport.x = (float)(x - 2);
+        info.viewport.y = (float)(y - 3);
+        info.scissor = (VkRect2D){{x, y}, {1, 1}};
+        result = dm_m4_draw_submit(draw, &info, step);
+        if (result != VK_SUCCESS) break;
+        const unsigned offset = 4u * (unsigned)(y * SIDE + x);
+        const unsigned start = offset / 4096 * 4096, end = start + 4096 < BYTES ? start + 4096 : BYTES;
+        const struct dm_m4_draw_rows rows = writes.color_rows[slot];
+        if (memcmp(pixels + offset, expected, 4) || (i == 2 ? !no_attachment_writes(&writes) :
+            (writes.colors != (1u << slot) || rows.first != start / (4 * SIDE) ||
+             rows.end != (end - 1) / (4 * SIDE) + 1))) {
+            *step = "verify large tight color readback retains exact chunk bounds and the final partial chunk";
+            result = VK_ERROR_UNKNOWN;
+            break;
+        }
+    }
+    free(pixels);
+    return result;
+}
+
 static VkResult attachment_writes_smoke(struct dm_m4_draw *draw, const struct dm_m4_device *device,
                                         const struct dm_m4_draw_info *base, unsigned location,
                                         const uint8_t expected_color[4], unsigned visible, const char **step)
@@ -337,6 +479,17 @@ static VkResult attachment_writes_smoke(struct dm_m4_draw *draw, const struct dm
         memcmp(&color[2][4 * 4], expected_color, 4) || color[2][4 * 2] != 0x72 || color[2][4 * 3] != 0x72 ||
         memcmp(depth, depth_before, sizeof depth) || memcmp(stencil, stencil_before, sizeof stencil))
         return VK_ERROR_UNKNOWN;
+    *step = "verify padded color reports only the affected linear rows";
+    const struct dm_m4_draw_rows rows = writes.color_rows[location];
+    if (rows.first != 1 || rows.end <= 2 || rows.end >= SIDE) return VK_ERROR_UNKNOWN;
+    for (unsigned y = 0; y < SIDE; ++y) {
+        unsigned changed = 0;
+        for (unsigned x = 0; x < 4 * SIDE; ++x) changed |= color[y][x] != 0x72;
+        if ((changed && (y < rows.first || y >= rows.end)) ||
+            (!changed && (y == rows.first || y == rows.end - 1)))
+            return VK_ERROR_UNKNOWN;
+    }
+
     for (unsigned y = 0; y < SIDE; ++y)
         for (unsigned x = 0; x < COLOR_PITCH; ++x)
             if (masked[y][x] != 0xa5) return VK_ERROR_UNKNOWN;
@@ -353,6 +506,7 @@ static VkResult attachment_writes_smoke(struct dm_m4_draw *draw, const struct dm
     if (result != VK_SUCCESS) return result;
     *step = "verify changed depth with masked color and same-value stencil writes";
     if (samples != 2u * (visible - 2u) || writes.colors || writes.depth_stencil != VK_IMAGE_ASPECT_DEPTH_BIT ||
+        writes.color_rows[location].end || writes.depth_rows.end ||
         (depth[2][4] & (z32 ? UINT32_MAX : 0xffffffu)) != 0 ||
         (depth[2][3] & (z32 ? UINT32_MAX : 0xffffffu)) != far_z ||
         memcmp(stencil, stencil_before, sizeof stencil))
@@ -380,6 +534,7 @@ static VkResult attachment_writes_smoke(struct dm_m4_draw *draw, const struct dm
     if (result != VK_SUCCESS) return result;
     *step = "verify changed stencil with same-value depth and color writes";
     if (samples != 3u * visible - 5u || writes.colors || writes.depth_stencil != VK_IMAGE_ASPECT_STENCIL_BIT ||
+        writes.color_rows[location].end || writes.depth_rows.end ||
         stencil[2][4] != 0x36 || stencil[2][3] != 0x5f || stencil[6][6] != 0x35 ||
         memcmp(depth, depth_before, sizeof depth))
         return VK_ERROR_UNKNOWN;
@@ -406,6 +561,7 @@ static VkResult attachment_writes_smoke(struct dm_m4_draw *draw, const struct dm
     if (result != VK_SUCCESS) return result;
     *step = "verify standalone stencil readback with unchanged color";
     if (samples != visible || writes.colors || writes.depth_stencil != VK_IMAGE_ASPECT_STENCIL_BIT ||
+        writes.depth_rows.first != rows.first || writes.depth_rows.end != rows.end ||
         stencil[2][4] != 0x3a || stencil[2][3] != 0x5a || stencil[6][6] != 0x35)
         return VK_ERROR_UNKNOWN;
     for (unsigned y = 0; y < SIDE; ++y)
@@ -417,10 +573,31 @@ static VkResult attachment_writes_smoke(struct dm_m4_draw *draw, const struct dm
     result = dm_m4_draw_submit(draw, &info, step);
     if (result != VK_SUCCESS) return result;
     *step = "verify same-value standalone stencil writes still pass occlusion";
-    if (samples != 2u * visible || writes.colors || writes.depth_stencil ||
+    if (samples != 2u * visible || !no_attachment_writes(&writes) ||
         memcmp(stencil, stencil_before, sizeof stencil))
         return VK_ERROR_UNKNOWN;
     return VK_SUCCESS;
+}
+
+static PFN_vkGetDeviceProcAddr draw_smoke_device_proc;
+static PFN_vkCreateImage draw_smoke_create_image;
+static unsigned draw_smoke_sample_images;
+
+static VKAPI_ATTR VkResult VKAPI_CALL draw_smoke_count_create_image(VkDevice vk, const VkImageCreateInfo *ci,
+                                                                   const VkAllocationCallbacks *alloc, VkImage *out)
+{
+    if (ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ++draw_smoke_sample_images;
+    return draw_smoke_create_image(vk, ci, alloc, out);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL draw_smoke_count_device_proc(VkDevice vk, const char *name)
+{
+    PFN_vkVoidFunction proc = draw_smoke_device_proc(vk, name);
+    if (proc && !strcmp(name, "vkCreateImage")) {
+        draw_smoke_create_image = (PFN_vkCreateImage)proc;
+        return (PFN_vkVoidFunction)draw_smoke_count_create_image;
+    }
+    return proc;
 }
 
 static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
@@ -455,7 +632,7 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     OP(4, 43), 2, 18, volume ? 0x3f400000 : 0x3f800000, // %18 = OpConstant %2 0.75 (volume) or 1.0 (array)
     OP(6, 44), 3, 11, 10, 10, 18,               // %11 = OpConstantComposite %3 %10 %10 %18
     OP(4, 59), 7, 12, 0,                        // %12 = OpVariable %7 UniformConstant
-    OP(4, 59), 7, 20, 0,                        // Second sampler for the same depth image
+    OP(4, 59), 7, 20, 0,                        // Second depth sampler with its own descriptor
     OP(4, 59), 8, 13, 3,                        // %13 = OpVariable %8 Output
     OP(5, 54), 1, 14, 0, 9,                     // %14 = OpFunction %1 None %9
     OP(2, 248), 15,                             // %15 = OpLabel
@@ -469,7 +646,7 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     const uint32_t shadow_end[] = {
     OP(6, 89), 2, 17, 16, 11, 10,               // %17 = OpImageSampleDrefImplicitLod %2 %16 %11 %10
     OP(4, 61), 6, 21, 20,                       // %21 = OpLoad %6 %20
-    OP(6, 89), 2, 22, 21, 11, 10,               // %22 = second comparison of the same texel
+    OP(6, 89), 2, 22, 21, 11, 10,               // %22 = comparison through the second descriptor
     OP(7, 80), 4, 19, 17, 22, 17, 18,           // %19 = OpCompositeConstruct %4 %17 %22 %17 %18
     OP(3, 62), 13, 19,                          // OpStore %13 %19
     OP(1, 253), OP(1, 56),
@@ -523,7 +700,13 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     *step = "create staged draw test fragment set";
     result = make_set(vk, &set, NULL, &ps.set_layout);
     if (result != VK_SUCCESS) goto done;
-    result = dm_m4_draw_create(&draw, device, requirements, step);
+    struct dm_m4_device counted_device = *device;
+    if (shadow) {
+        draw_smoke_device_proc = device->get_device_proc;
+        counted_device.get_device_proc = draw_smoke_count_device_proc;
+        draw_smoke_sample_images = 0;
+    }
+    result = dm_m4_draw_create(&draw, shadow ? &counted_device : device, requirements, step);
     if (result != VK_SUCCESS) goto done;
     const struct dm_m4_shader_binding recipe = {
         .binding = 1, .count = 1, .descriptor_type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -542,9 +725,10 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     const struct dm_m4_draw_pixels faces[] = {
         texels[0], texels[0], texels[0], texels[0], texels[1], texels[0],
     }; // direction (0.5, 0.5, 1) selects +Z, not face zero.
-    float depth_layers[][2] = {{0.25f, 0.0f}, {0.75f, 0.0f}};
-    const struct dm_m4_draw_pixels depth_texels[] = {
-        {depth_layers[0], sizeof(float), 0}, {depth_layers[1], sizeof(float), 0},
+    enum { DEPTH_TEXELS = 513 };
+    // Each layer has one padding float; the shader samples the middle texel.
+    float depth_layers[2][DEPTH_TEXELS + 1] = {
+        {[DEPTH_TEXELS / 2] = 0.25f}, {[DEPTH_TEXELS / 2] = 0.75f},
     };
     // A 1x2x4 volume needs three mips even though its largest XY dimension
     // is two. At mip 1 the selected second slice follows a padded first row.
@@ -557,9 +741,9 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     uint8_t *texel = volume ? mip1 + 8 : rgba_texel;
     struct dm_m4_draw_sampled_image texture = {
         .format = shadow ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
-        .width = 1, .height = volume ? 2u : 1u,
+        .width = 1, .height = shadow ? DEPTH_TEXELS : volume ? 2u : 1u,
         .level_count = volume ? 3u : 1u,
-        .levels = shadow ? depth_texels : cube ? faces : volume ? volume_mips : arrayed ? texels : texels + 1,
+        .levels = shadow ? NULL : cube ? faces : volume ? volume_mips : arrayed ? texels : texels + 1,
         .array_layers = arrayed ? 2u : 0u, .depth = volume ? 4u : 0u, .cube = cube,
         .sampler = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                     .compareEnable = shadow, .compareOp = VK_COMPARE_OP_LESS,
@@ -567,20 +751,37 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     };
     struct checked_smoke_upload encoded = {.planes = texture.levels};
     const struct dm_m4_draw_sample_upload upload = {
-        .pool_generation = 1, .id = 19, .kind = recipe.image.type, .layers = shadow ? 2u : 1u,
-        .encoded = shadow ? (const uint8_t *)depth_layers : rgba_texel,
-        .encoded_size = shadow ? sizeof depth_layers : sizeof rgba_texel,
-        .layer_bytes = sizeof rgba_texel, .layer_stride = shadow ? sizeof depth_layers[0] : sizeof rgba_texel,
+        .pool_generation = 1, .id = 19, .kind = recipe.image.type, .layers = 1,
+        .encoded = rgba_texel, .encoded_size = sizeof rgba_texel,
+        .layer_bytes = sizeof rgba_texel, .layer_stride = sizeof rgba_texel,
         .context = &encoded, .materialize = checked_smoke_materialize,
     };
-    if (shadow || location) {
+    struct draw_smoke_depth_upload shadow_source = {.upload = {
+        .pool_generation = 1, .id = 19, .kind = recipe.image.type, .layers = 2,
+        .encoded = (const uint8_t *)&depth_layers, .encoded_size = sizeof depth_layers - sizeof(float),
+        .layer_bytes = DEPTH_TEXELS * sizeof(float), .layer_stride = sizeof depth_layers[0],
+        .context = &shadow_source, .write_mip = draw_smoke_write_depth, .share_depth_backing = 1,
+    }};
+    struct draw_smoke_depth_upload shadow_alias = shadow_source;
+    ++shadow_alias.upload.id;
+    shadow_alias.upload.context = &shadow_alias;
+    struct dm_m4_draw_sampled_image alias_texture = texture;
+    alias_texture.upload = &shadow_alias.upload;
+    if (shadow) {
+        smoke_depth_base = shadow_source.upload.encoded;
+        smoke_depth_size = shadow_source.upload.encoded_size;
+        smoke_depth_version = 1;
+        smoke_depth_hits = 0;
+        dm_m4_draw_watch_samples(draw, smoke_depth_watch);
+        texture.upload = &shadow_source.upload;
+    } else if (location) {
         texture.levels = NULL;
         texture.upload = &upload;
     }
     VkSamplerCreateInfo opposite = texture.sampler;
     opposite.compareOp = VK_COMPARE_OP_GREATER;
-    const struct dm_m4_draw_binding bindings[] = {
-        {.texture = &texture}, {.texture = &texture, .sampler = &opposite},
+    struct dm_m4_draw_binding bindings[] = {
+        {.texture = &texture}, {.texture = &alias_texture, .sampler = &opposite},
     };
     const VkVertexInputBindingDescription stream = {.stride = 16, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
     const VkVertexInputAttributeDescription attribute = {.format = VK_FORMAT_R32G32B32A32_SFLOAT};
@@ -658,6 +859,11 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
         result = VK_ERROR_UNKNOWN;
         goto done;
     }
+    if (shadow && (draw_smoke_sample_images != 1 || shadow_source.writes != 1 || shadow_alias.writes)) {
+        *step = "verify distinct active shadow registrations share one Vulkan image and direct write";
+        result = VK_ERROR_UNKNOWN;
+        goto done;
+    }
     if (location && memcmp(&first[2][8], untouched, sizeof untouched)) {
         *step = "verify slot zero stays untouched when the shader writes slot two across a hole";
         result = VK_ERROR_UNKNOWN;
@@ -666,16 +872,28 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     if (location) {
         result = attachment_writes_smoke(draw, device, &info, location, texel, visible, step);
         if (result != VK_SUCCESS) goto done;
+        result = tight_attachment_rows_smoke(draw, &info, location, texel, step);
+        if (result != VK_SUCCESS) goto done;
+        result = large_attachment_rows_smoke(draw, &info, location, texel, step);
+        if (result != VK_SUCCESS) goto done;
     }
     if (shadow) {
-        // The next draw samples a different depth array, then the first
-        // registered view returns. A miss must not evict that resident view.
-        struct dm_m4_draw_sampled_image alternate = texture;
-        const struct dm_m4_draw_pixels layers[] = {depth_texels[0], depth_texels[0]};
-        alternate.upload = NULL;
-        alternate.levels = layers;
-        const struct dm_m4_draw_binding other[] = {
-            {.texture = &alternate}, {.texture = &alternate, .sampler = &opposite},
+        // Leave different eager images at the front of the inactive suffix
+        // and a registered image resident behind them on the next draw.
+        struct dm_m4_draw_sampled_image donor = texture;
+        const struct dm_m4_draw_pixels near_layer = {depth_layers[0], DEPTH_TEXELS * sizeof(float), 0};
+        const struct dm_m4_draw_pixels layers[] = {near_layer, near_layer};
+        donor.upload = NULL;
+        donor.levels = layers;
+        struct dm_m4_draw_sampled_image alternate = donor;
+        const float near_depth = 0.25f;
+        const struct dm_m4_draw_pixels small[] = {
+            {&near_depth, sizeof near_depth, 0}, {&near_depth, sizeof near_depth, 0},
+        };
+        alternate.height = 1;
+        alternate.levels = small;
+        struct dm_m4_draw_binding other[] = {
+            {.texture = &alternate}, {.texture = &donor, .sampler = &opposite},
         };
         struct dm_m4_draw_info interleaved = info;
         interleaved.ps.bindings = other;
@@ -689,6 +907,25 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
             result = VK_ERROR_UNKNOWN;
             goto done;
         }
+        // A new key cannot inherit the donor's contents. The original
+        // victim is the 1x1 image, but the second eager image fits.
+        struct draw_smoke_depth_upload recycled = {.upload = shadow_source.upload};
+        recycled.upload.id = shadow_alias.upload.id + 1;
+        recycled.upload.context = &recycled;
+        struct dm_m4_draw_sampled_image replacement = texture;
+        replacement.upload = &recycled.upload;
+        other[0].texture = other[1].texture = &replacement;
+        const unsigned creates = draw_smoke_sample_images;
+        zs[2][2] = 1.0f;
+        result = dm_m4_draw_submit(draw, &interleaved, step);
+        if (result != VK_SUCCESS) goto done;
+        if (memcmp(&rgba[2][8], initial_shadow, sizeof initial_shadow) || recycled.writes != 1 ||
+            draw_smoke_sample_images != creates) {
+            *step = "verify a compatible inactive sampled image is reuploaded for a new key without creation";
+            result = VK_ERROR_UNKNOWN;
+            goto done;
+        }
+
         // Reverse the two independent comparisons without changing the
         // strided depth backing or materializing another image.
         texture.sampler.compareOp = VK_COMPARE_OP_GREATER;
@@ -708,28 +945,83 @@ static VkResult draw_pixels_smoke(const struct dm_m4_device *device,
     const uint8_t reversed_shadow[] = {0, 255, 0, 255};
     *step = shadow ? "verify independent samplers reuse an unchanged checked depth view" :
                     "verify the next draw preserves prior depth and color";
-    if ((shadow ? memcmp(&rgba[2][8], reversed_shadow, sizeof reversed_shadow) || encoded.materializations != 1 :
-                  rgba[2][8] != 198) || zs[2][2] != 0.25f)
+    if ((shadow ? memcmp(&rgba[2][8], reversed_shadow, sizeof reversed_shadow) ||
+                  shadow_source.writes != 1 || shadow_alias.writes : rgba[2][8] != 198) || zs[2][2] != 0.25f)
         result = VK_ERROR_UNKNOWN;
     if (result != VK_SUCCESS) goto done;
     if (shadow) {
-        depth_layers[0][1] = 1.0f; // gap between the two checked layer spans
+        depth_layers[0][DEPTH_TEXELS] = 1.0f; // gap between the two checked layer spans
+        ++smoke_depth_version;
         zs[2][2] = 1.0f;
         result = dm_m4_draw_submit(draw, &info, step);
         if (result != VK_SUCCESS) goto done;
         *step = "verify padding between checked layers does not invalidate the sample";
-        if (memcmp(&rgba[2][8], reversed_shadow, sizeof reversed_shadow) || encoded.materializations != 1) {
+        if (memcmp(&rgba[2][8], reversed_shadow, sizeof reversed_shadow) ||
+            shadow_source.writes != 1 || shadow_alias.writes) {
             result = VK_ERROR_UNKNOWN;
             goto done;
         }
-        depth_layers[1][0] = 0.25f;
+        depth_layers[1][DEPTH_TEXELS / 2] = 0.25f;
+        ++smoke_depth_version;
         zs[2][2] = 1.0f;
         result = dm_m4_draw_submit(draw, &info, step);
         if (result != VK_SUCCESS) goto done;
         *step = "verify changed encoded bytes in the second checked layer reach the GPU";
-        if (memcmp(&rgba[2][8], initial_shadow, sizeof initial_shadow) || encoded.materializations != 2) {
+        if (memcmp(&rgba[2][8], initial_shadow, sizeof initial_shadow) ||
+            !smoke_depth_hits || shadow_source.writes != 2 || shadow_alias.writes) {
             result = VK_ERROR_UNKNOWN;
             goto done;
+        }
+
+        // Activate the previous alias first with changed bytes. Its old active
+        // hit was not a registration-specific resident image for this submit.
+        depth_layers[1][DEPTH_TEXELS / 2] = 0.75f;
+        ++smoke_depth_version;
+        alias_texture.sampler = texture.sampler;
+        bindings[0].texture = &alias_texture;
+        bindings[1].texture = &texture;
+        zs[2][2] = 1.0f;
+        result = dm_m4_draw_submit(draw, &info, step);
+        if (result != VK_SUCCESS) goto done;
+        *step = "verify the previous shadow alias uploads changed backing when activated first";
+        if (memcmp(&rgba[2][8], reversed_shadow, sizeof reversed_shadow) ||
+            shadow_alias.writes != 1 || shadow_source.writes != 2) {
+            result = VK_ERROR_UNKNOWN;
+            goto done;
+        }
+
+        // Change one sharing prerequisite at a time. The short view samples
+        // near the front of layer one instead of the far texel in its middle.
+        const float near_layers[2][DEPTH_TEXELS + 1] = {{0}, {[DEPTH_TEXELS / 2] = 0.25f}};
+        const struct {
+            const uint8_t *backing;
+            uint32_t height;
+            const char *message;
+        } mismatches[] = {
+            {(const uint8_t *)&near_layers, DEPTH_TEXELS, "verify different shadow backing does not share"},
+            {shadow_source.upload.encoded, 3, "verify a different Vulkan shadow view does not share"},
+        };
+        const uint8_t dark_shadow[] = {0, 0, 0, 255};
+        for (unsigned i = 0; i < sizeof mismatches / sizeof *mismatches; ++i) {
+            struct draw_smoke_depth_upload separate = {.upload = shadow_alias.upload};
+            separate.upload.id = shadow_alias.upload.id + 2 + i;
+            separate.upload.context = &separate;
+            separate.upload.encoded = mismatches[i].backing;
+            struct dm_m4_draw_sampled_image different = alias_texture;
+            different.height = mismatches[i].height;
+            different.upload = &separate.upload;
+            bindings[1].texture = &different;
+            memcpy(&rgba[2][8], untouched, sizeof untouched);
+            zs[2][2] = 1.0f;
+            result = dm_m4_draw_submit(draw, &info, step);
+            bindings[1].texture = &texture;
+            if (result != VK_SUCCESS) goto done;
+            *step = mismatches[i].message;
+            if (memcmp(&rgba[2][8], dark_shadow, sizeof dark_shadow) || separate.writes != 1 ||
+                shadow_alias.writes != 1) {
+                result = VK_ERROR_UNKNOWN;
+                goto done;
+            }
         }
     }
     if (location) {

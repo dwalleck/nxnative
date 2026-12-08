@@ -115,20 +115,49 @@ static uint64_t scaled_guest_clock(uint64_t rate) {
 static uint64_t ticks(void) { return scaled_guest_clock(tick_rate); }
 uint64_t dm_guest_time_ns(void) { return scaled_guest_clock(UINT64_C(1000000000)); }
 
-static volatile LONG64 vm_generation;
-uint64_t dm_guest_access_generation(void) {
-    return (uint64_t)ReadAcquire64(&vm_generation);
+static volatile LONG64 vm_generation, heap_generation;
+
+// The heap reservation bounds are fixed before any guest thread runs.
+static int overlaps_heap(uint64_t address, uint64_t size) {
+    return heap.size && size && (address < heap.base ? size > heap.base - address :
+                                 address - heap.base < heap.size);
 }
+
+// Bracket revocation: odd means a change is in flight, even is cacheable.
+// Writers hold texture_watch_lock, except during single-threaded loading.
+static void advance_access_generation(int affects_heap) {
+    InterlockedIncrement64(&vm_generation);
+    if (affects_heap) InterlockedIncrement64(&heap_generation);
+}
+
+uint64_t dm_guest_access_generation(void) {
+    const LONG64 gen = ReadAcquire64(&vm_generation);
+    return gen & 1 ? 0 : (uint64_t)gen;
+}
+
+#include "m2_texture_watch.inc"
+
 static void protect(void *address, size_t size, DWORD permission) {
     DWORD old;
     dm_guest_gpu_unmap_begin(address, size);
+    // Replay takes the display lock before it can observe a texture. Keep
+    // display -> watcher ordering when both locks are needed for a VM change.
+    AcquireSRWLockExclusive(&texture_watch_lock);
+    const int affects_heap = overlaps_heap((uintptr_t)address, size);
+    advance_access_generation(affects_heap);
     if (!VirtualProtect(address, size, permission, &old)) dm_fail("VirtualProtect: %lu", GetLastError());
-    InterlockedIncrement64(&vm_generation);
+    advance_access_generation(affects_heap);
+    texture_watch_invalidate();
+    ReleaseSRWLockExclusive(&texture_watch_lock);
     dm_guest_gpu_unmap_end();
 }
 static void commit(uint64_t address, uint64_t size) {
-    if (size && !VirtualAlloc((void *)(uintptr_t)address, size, MEM_COMMIT, PAGE_READWRITE))
+    if (!size) return;
+    AcquireSRWLockExclusive(&texture_watch_lock);
+    if (!VirtualAlloc((void *)(uintptr_t)address, size, MEM_COMMIT, PAGE_READWRITE))
         dm_fail("VirtualAlloc commit %#" PRIx64 " + %#" PRIx64 ": %lu", address, size, GetLastError());
+    texture_watch_invalidate();
+    ReleaseSRWLockExclusive(&texture_watch_lock);
     // Committing PAGE_READWRITE cannot revoke an existing positive access
     // proof. There are no cached failures; newly accessible pages are queried.
 }
@@ -137,10 +166,15 @@ static void decommit(uint64_t address, uint64_t size) {
     // Keep the single guest VA reservation intact so recommitting gives the SDK the same address.
     if (!size) return;
     dm_guest_gpu_unmap_begin((const void *)(uintptr_t)address, size);
+    AcquireSRWLockExclusive(&texture_watch_lock);
+    const int affects_heap = overlaps_heap(address, size);
+    advance_access_generation(affects_heap);
 #pragma warning(suppress: 6250)
     if (!VirtualFree((void *)(uintptr_t)address, size, MEM_DECOMMIT))
         dm_fail("VirtualFree decommit %#" PRIx64 " + %#" PRIx64 ": %lu", address, size, GetLastError());
-    InterlockedIncrement64(&vm_generation);
+    advance_access_generation(affects_heap);
+    texture_watch_invalidate();
+    ReleaseSRWLockExclusive(&texture_watch_lock);
     dm_guest_gpu_unmap_end();
 }
 
@@ -184,7 +218,7 @@ static int service_contains(uint64_t base, uint64_t size) {
     return 0;
 }
 
-static void reserve(uint64_t size, uint64_t stack_size, uint64_t alias_size) {
+static int reserve(uint64_t size, uint64_t stack_size, uint64_t alias_size) {
     if (size >= DM_GUEST_LIMIT || size < DM_MODULE_ROOM || stack_size < 0x800000 ||
         stack_size > size - DM_MODULE_ROOM || alias_size > size - DM_MODULE_ROOM - stack_size ||
         ((size | stack_size | alias_size) & (DM_PAGE - 1))) dm_fail("invalid guest region sizes");
@@ -195,7 +229,12 @@ static void reserve(uint64_t size, uint64_t stack_size, uint64_t alias_size) {
     MEM_EXTENDED_PARAMETER param = {0};
     param.Type = MemExtendedParameterAddressRequirements;
     param.Pointer = &bounds;
-    arena = (struct dm_span){ (uintptr_t)VirtualAlloc2(GetCurrentProcess(), NULL, size, MEM_RESERVE, PAGE_NOACCESS, &param, 1), size };
+    void *base = VirtualAlloc2(GetCurrentProcess(), NULL, size, MEM_RESERVE | MEM_WRITE_WATCH,
+                               PAGE_NOACCESS, &param, 1);
+    const int write_watch = base != NULL;
+    if (!write_watch)
+        base = VirtualAlloc2(GetCurrentProcess(), NULL, size, MEM_RESERVE, PAGE_NOACCESS, &param, 1);
+    arena = (struct dm_span){(uintptr_t)base, size};
     if (!arena.base) dm_fail("cannot reserve guest AS: %lu", GetLastError());
     heap = (struct dm_span){ arena.base + DM_MODULE_ROOM, size - DM_MODULE_ROOM - stack_size - alias_size };
     stacks = (struct dm_span){ heap.base + heap.size, stack_size };
@@ -213,6 +252,7 @@ static void reserve(uint64_t size, uint64_t stack_size, uint64_t alias_size) {
     bind_guest_tls(thread_area, &main_thread);
     printf("guest AS %p +%#" PRIx64 "  heap %p alias %p stack %p\n", (void *)(uintptr_t)arena.base,
            arena.size, (void *)(uintptr_t)heap.base, (void *)(uintptr_t)alias.base, (void *)(uintptr_t)stacks.base);
+    return write_watch;
 }
 
 static int page_span(uint64_t addr, uint64_t *base, uint64_t *size, DWORD *prot) {
@@ -227,72 +267,123 @@ static int page_span(uint64_t addr, uint64_t *base, uint64_t *size, DWORD *prot)
 // VirtualQuery walks to the end of a homogeneous extent. On a multi-GiB
 // heap that costs milliseconds even to validate a four-byte NVN value.
 // Cache only positive accessibility results, never guest QueryMemory replies.
-static int accessible_span(uint64_t p, int write, uint64_t *end) {
-    static __declspec(thread) struct cached_access {
+// A heap-only walk uses a separate cache. An unrelated VM change can split a
+// native extent at the heap boundary, so those proofs end at that boundary.
+struct access_cache {
+    LONG64 generation;
+    unsigned used, hot, replace;
+    struct cached_access {
         uint64_t begin, end;
         int writable;
     } spans[32];
-    static __declspec(thread) unsigned used, hot, replace;
-    static __declspec(thread) LONG64 generation;
-    const LONG64 gen = ReadAcquire64(&vm_generation);
-    if (generation != gen) {
-        used = hot = replace = 0;
-        generation = gen;
+};
+
+static struct access_cache *access_cache_for(volatile LONG64 *generation, LONG64 gen) {
+    static __declspec(thread) struct access_cache caches[2];
+    struct access_cache *cache = &caches[generation == &heap_generation];
+    if (cache->generation != gen) {
+        cache->used = cache->hot = cache->replace = 0;
+        cache->generation = gen;
     }
-    for (unsigned n = 0, i = hot; n < used; ++n) {
-        const struct cached_access *s = &spans[i];
+    return cache;
+}
+
+enum access_result { ACCESS_RETRY = -1, ACCESS_DENIED, ACCESS_OK };
+static enum access_result accessible_span(struct access_cache *cache, volatile LONG64 *generation,
+                                          uint64_t p, int write, uint64_t *end) {
+    for (unsigned n = 0, i = cache->hot; n < cache->used; ++n) {
+        const struct cached_access *s = &cache->spans[i];
         if (p >= s->begin && p < s->end && (!write || s->writable)) {
-            hot = i;
+            cache->hot = i;
             *end = s->end;
-            return 1;
+            return ACCESS_OK;
         }
-        if (++i == used) i = 0;
+        if (++i == cache->used) i = 0;
     }
     uint64_t base, count;
     DWORD prot;
-    if (!page_span(p, &base, &count, &prot) || (prot != PAGE_READWRITE &&
-        (write || (prot != PAGE_READONLY && prot != PAGE_EXECUTE_READ)))) return 0;
+    const int found = page_span(p, &base, &count, &prot);
+    // Don't publish a query result sampled across a revocation. The barrier
+    // orders the query before validating the epoch on weakly ordered hosts.
+    MemoryBarrier();
+    if (ReadAcquire64(generation) != cache->generation) return ACCESS_RETRY;
+    if (!found || (prot != PAGE_READWRITE &&
+        (write || (prot != PAGE_READONLY && prot != PAGE_EXECUTE_READ)))) return ACCESS_DENIED;
     *end = base + count;
+    if (generation == &heap_generation) {
+        if (base < heap.base) base = heap.base;
+        if (*end > heap.base + heap.size) *end = heap.base + heap.size;
+    }
     // VirtualQuery starts at the requested page, not at the start of its
     // homogeneous region. A descending query extends the same suffix;
     // don't displace unrelated proofs with copies of that suffix.
     const int writable = prot == PAGE_READWRITE;
-    for (unsigned i = 0; i < used; ++i) {
-        if (spans[i].end == *end && spans[i].writable == writable) {
-            if (base < spans[i].begin) spans[i].begin = base;
-            hot = i;
-            return 1;
+    for (unsigned i = 0; i < cache->used; ++i) {
+        struct cached_access *s = &cache->spans[i];
+        if (s->end == *end && s->writable == writable) {
+            if (base < s->begin) s->begin = base;
+            cache->hot = i;
+            return ACCESS_OK;
         }
     }
-    hot = used < ARRAYSIZE(spans) ? used++ : replace++ % ARRAYSIZE(spans);
-    spans[hot] = (struct cached_access){base, *end, writable};
-    return 1;
+    cache->hot = cache->used < ARRAYSIZE(cache->spans) ? cache->used++ :
+                 cache->replace++ % ARRAYSIZE(cache->spans);
+    cache->spans[cache->hot] = (struct cached_access){base, *end, writable};
+    return ACCESS_OK;
 }
 int dm_guest_range(const void *ptr, size_t size, int write) {
     uint64_t addr = (uintptr_t)ptr;
     if (!contains(arena, addr, size)) return 0;
-    for (uint64_t p = addr, end = addr + size; p < end;) {
-        if (!accessible_span(p, write, &p)) return 0;
+    if (!size) return 1;
+    volatile LONG64 *generation = contains(heap, addr, size) ? &heap_generation : &vm_generation;
+    // All segments must use the same epoch, even when the range crosses
+    // the heap boundary. A cache hit is a check at that epoch, not a pin.
+    for (;;) {
+        LONG64 gen = ReadAcquire64(generation);
+        if (gen & 1) {
+            // The writer already holds this lock. Readers called from the
+            // watcher itself always see an even generation.
+            AcquireSRWLockShared(&texture_watch_lock);
+            gen = ReadAcquire64(generation);
+            ReleaseSRWLockShared(&texture_watch_lock);
+        }
+        struct access_cache *cache = access_cache_for(generation, gen);
+        for (uint64_t p = addr, end = addr + size;;) {
+            if (p >= end) return 1;
+            const enum access_result result = accessible_span(cache, generation, p, write, &p);
+            if (result == ACCESS_DENIED) return 0;
+            if (result == ACCESS_RETRY) break;
+        }
     }
-    return 1;
 }
 
 int dm_guest_string(const char *input, char *out, size_t capacity) {
     uint64_t p = (uintptr_t)input;
+    if (!capacity || !contains(arena, p, 1)) return 0;
+    // Unlike the range predicate, this copies bytes before returning.
+    AcquireSRWLockShared(&texture_watch_lock);
+    volatile LONG64 *generation = contains(heap, p, capacity) ? &heap_generation : &vm_generation;
+    struct access_cache *cache = access_cache_for(generation, ReadAcquire64(generation));
+    int found = 0;
     for (size_t at = 0; at < capacity && contains(arena, p, 1);) {
         uint64_t end;
-        if (!accessible_span(p, 0, &end)) return 0;
+        if (accessible_span(cache, generation, p, 0, &end) != ACCESS_OK) break;
         uint64_t available = end - p, remaining = arena.base + arena.size - p;
         if (available > remaining) available = remaining;
         size_t take = available < capacity - at ? (size_t)available : capacity - at;
         const char *src = (const char *)(uintptr_t)p;
         const char *nul = memchr(src, 0, take);
-        if (nul) { memcpy(out + at, src, (size_t)(nul - src) + 1); return 1; }
+        if (nul) {
+            memcpy(out + at, src, (size_t)(nul - src) + 1);
+            found = 1;
+            break;
+        }
         memcpy(out + at, src, take);
         at += take;
         p += take;
     }
-    return 0;
+    ReleaseSRWLockShared(&texture_watch_lock);
+    return found;
 }
 
 static int guest_write_ok(uint64_t addr, size_t size) {
@@ -1322,7 +1413,7 @@ int main(int argc, char **argv) {
     char mode[2];
     if (GetEnvironmentVariableA("DM_OPMODE", mode, ARRAYSIZE(mode)) == 1 && (mode[0] == '0' || mode[0] == '1'))
         oe_operation_mode = mode[0] - '0';
-    reserve(size, stack, alias_size);
+    const int write_watch = reserve(size, stack, alias_size);
     unsigned char **tls;
     memcpy(&tls, (const unsigned char *)NtCurrentTeb() + 0x58, sizeof(tls));
     uintptr_t base = (uintptr_t)tls[_tls_index];
@@ -1340,8 +1431,10 @@ int main(int argc, char **argv) {
     }
     service_base = next;
     for (size_t i = 0; i < nmodules; ++i) dm_module_relocate(&modules[i], modules, nmodules);
+    advance_access_generation(1);
     for (size_t i = 0; i < nmodules; ++i) dm_module_seal(&modules[i]);
-    InterlockedIncrement64(&vm_generation);
+    advance_access_generation(1);
+    if (write_watch) texture_watch_enable(arena.base, arena.size);
     if (!AddVectoredExceptionHandler(1, guest_fault)) dm_fail("cannot install guest fault handler");
     if (fixture_mode) {
         uint64_t r = enter((uintptr_t)modules[0].base + 0x100, 0, 0);

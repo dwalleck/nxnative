@@ -6,6 +6,7 @@
 #include <wchar.h>
 #include "m4_replay_device.h"
 #include "m4_draw.h"
+#include "m2_texture_watch.h"
 
 struct shader_entry {
     struct shader_entry *next;
@@ -138,6 +139,7 @@ VkResult dm_replay_start(struct dm_replay_device *r, const struct dm_m4_device *
     const char *step = "draw context";
     r->device = device;
     VkResult result = dm_m4_draw_create(&r->draw, device, &r->requirements, &step);
+    if (result == VK_SUCCESS) dm_m4_draw_watch_samples(r->draw, dm_texture_watch);
     if (result != VK_SUCCESS) fprintf(stderr, "[RED] Vulkan: %s (VkResult %d)\n", step, (int)result);
     return result;
 }

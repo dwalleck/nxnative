@@ -474,10 +474,8 @@ static uint32_t mip_size(uint32_t value, uint32_t level)
     return value ? value : 1;
 }
 
-static int same_sample_backing(const struct draw_sample *sample, const struct dm_m4_draw_sample_upload *upload)
+static int sample_bytes_equal(const struct draw_sample *sample, const struct dm_m4_draw_sample_upload *upload)
 {
-    if (!sample->resident || !sample->snapshot || sample->snapshot_size != upload->layer_bytes * upload->layers)
-        return 0;
     if (upload->layer_stride == upload->layer_bytes)
         return m4_bytes_equal(sample->snapshot, upload->encoded, sample->snapshot_size);
     for (uint32_t layer = 0; layer < upload->layers; ++layer)
@@ -486,11 +484,38 @@ static int same_sample_backing(const struct draw_sample *sample, const struct dm
     return 1;
 }
 
+static int same_sample_backing(struct dm_m4_draw *d, struct draw_sample *sample,
+                               const struct dm_m4_draw_sample_upload *upload)
+{
+    if (!sample->resident || !sample->snapshot || sample->snapshot_size != upload->layer_bytes * upload->layers)
+        return 0;
+    int clean = 0;
+    uint64_t next = 0;
+    // Sub-page comparisons do not justify a kernel page query. For strided
+    // layers watch the enclosing span; writes in its gaps only cost a miss.
+    if (d->sample_watch && sample->snapshot_size >= 4096) {
+        const size_t span = (upload->layers - 1u) * upload->layer_stride + upload->layer_bytes;
+        next = d->sample_watch(upload->encoded, span, sample->validated, &clean);
+    }
+    if (sample->validated && next && clean) {
+        sample->validated = next;
+        m4_phase_bytes(M4_BYTES_SAMPLE_REUSED, sample->snapshot_size);
+        return 1;
+    }
+    m4_phase_bytes(M4_BYTES_SAMPLE_COMPARED, sample->snapshot_size);
+    // Observe BEFORE comparing: a store racing this read must still dirty
+    // the next interval. A mismatch must never establish an equality token.
+    const int equal = sample_bytes_equal(sample, upload);
+    sample->validated = equal ? next : 0;
+    return equal;
+}
+
 enum { SAMPLE_CACHE_BYTES = 512u * 1024u * 1024u, SAMPLE_INACTIVE_SLOTS = 4096 };
 
 static void remember_sample_backing(struct dm_m4_draw *d, struct draw_sample *sample,
                                     const struct dm_m4_draw_sample_upload *upload)
 {
+    sample->validated = 0;
     size_t size = upload ? upload->layer_bytes * upload->layers : 0;
     // Active images may exceed the cache budget. Such images still draw;
     // they need fresh staging instead of a retained encoded snapshot.
@@ -523,17 +548,20 @@ static int sample_layout_equal(const struct dm_m4_draw_sample_layout *a, const s
            x->stride == y->stride && x->pkg_layout == y->pkg_layout && x->gob_order == y->gob_order;
 }
 
-static int sample_key_equal(const struct draw_sample_key *a, const struct draw_sample_key *b)
+static int sample_backing_key_equal(const struct draw_sample_key *a, const struct draw_sample_key *b)
 {
     return a->address == b->address && a->generation == b->generation &&
-           (!a->generation || (a->id == b->id && a->kind == b->kind &&
+           (!a->generation || (a->kind == b->kind && a->shadow_writer == b->shadow_writer &&
             a->layer_bytes == b->layer_bytes && a->layer_stride == b->layer_stride &&
             sample_layout_equal(&a->layout, &b->layout)));
 }
 
 static uint32_t sample_hash(const struct draw_sample_key *key)
 {
-    uint64_t hash = key->address ^ key->generation ^ ((uint64_t)key->id << 32) ^ key->kind;
+    // Shadow registrations of the same backing probe one cluster. Inactive
+    // entries still require an exact ID; only an active binding can alias.
+    uint64_t hash = key->address ^ key->generation ^ key->kind;
+    if (!key->shadow_writer) hash ^= (uint64_t)key->id << 32;
     hash ^= hash >> 33;
     hash *= UINT64_C(0xff51afd7ed558ccd);
     return (uint32_t)(hash ^ (hash >> 33));
@@ -544,6 +572,32 @@ static int sample_view_equal(const struct draw_image *image, const struct dm_m4_
     return image->format == src->format && image->width == src->width && image->height == src->height &&
            image->depth == src->depth && image->levels == src->level_count && image->array_layers == src->array_layers &&
            image->cube == src->cube && components_equal(image->components, src->components);
+}
+
+static int reusable_sample_image(const struct draw_image *image, const struct dm_m4_draw_sampled_image *src,
+                                 VkImageAspectFlags aspects, VkFormatFeatureFlags features)
+{
+    // Sample slots all use the same optimal-tiling and transfer/sample usage.
+    return image->view && image->aspects == aspects && (image->features & features) == features &&
+           sample_view_equal(image, src);
+}
+
+static uint32_t sample_replacement_slot(const struct dm_m4_draw *d, uint32_t victim,
+                                        const struct dm_m4_draw_sampled_image *src, VkImageAspectFlags aspects,
+                                        VkFormatFeatureFlags features)
+{
+    // Check only the tail of the inactive suffix. Do not trade resident
+    // contents for an eager slot that the baseline would have discarded.
+    enum { LOOKBACK = 8 };
+    uint32_t slot = d->sample_slots;
+    const int can_evict_resident = d->samples[victim].resident;
+    for (unsigned n = 0; n < LOOKBACK && slot > d->sample_count; ++n) {
+        const struct draw_sample *candidate = &d->samples[--slot];
+        if (slot != victim && (can_evict_resident || !candidate->resident) &&
+            reusable_sample_image(&candidate->image, src, aspects, features))
+            return slot;
+    }
+    return victim;
 }
 
 // Indices are stable for active samples. Swaps and deletes update only the
@@ -591,13 +645,24 @@ static uint32_t find_sample(struct dm_m4_draw *d, const struct draw_sample_key *
                             const struct dm_m4_draw_sampled_image *src)
 {
     const uint32_t mask = d->sample_lookup_capacity - 1u;
+    uint32_t inactive = UINT32_MAX;
     for (uint32_t i = hash & mask; d->sample_lookup[i]; i = (i + 1u) & mask) {
         const uint32_t index = d->sample_lookup[i] - 1u;
-        const struct draw_sample *s = &d->samples[index];
-        if (s->hash == hash && sample_key_equal(&s->key, key) && sample_view_equal(&s->image, src))
+        struct draw_sample *s = &d->samples[index];
+        if (s->hash != hash || !sample_backing_key_equal(&s->key, key) || !sample_view_equal(&s->image, src))
+            continue;
+        if (s->key.id == key->id) {
+            if (!key->shadow_writer || index < d->sample_count) return index;
+            inactive = index;
+        } else if (key->shadow_writer && index < d->sample_count &&
+                   (s->upload || same_sample_backing(d, s, src->upload))) {
+            // A pending writer would read the identical bytes at staging;
+            // a previously uploaded image must still match its snapshot.
+            m4_phase_sample_image(M4_SAMPLE_DEPTH_ALIAS_SHARED);
             return index;
+        }
     }
-    return UINT32_MAX;
+    return inactive;
 }
 
 static VkResult prepare_sample_lookup(struct dm_m4_draw *d, uint32_t need)
@@ -657,6 +722,8 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
         .address = (uintptr_t)upload->encoded, .generation = upload->pool_generation, .id = upload->id,
         .kind = upload->kind, .layer_bytes = upload->layer_bytes, .layer_stride = upload->layer_stride,
         .layout = upload->layout,
+        .shadow_writer = upload->share_depth_backing &&
+            (src->format == VK_FORMAT_D16_UNORM || src->format == VK_FORMAT_D32_SFLOAT) ? upload->write_mip : NULL,
     };
     const uint32_t hash = sample_hash(&key);
     VkResult r = prepare_sample_lookup(d, d->sample_slots + 1u);
@@ -669,7 +736,7 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
         if (i < d->sample_count) { *index = i; return VK_SUCCESS; }
         struct draw_sample *next = &d->samples[d->sample_count];
         swap_sample_slots(d, d->sample_count, i);
-        if (key.generation && same_sample_backing(next, upload)) {
+        if (key.generation && same_sample_backing(d, next, upload)) {
             next->upload = NULL;
             next->pixels = NULL;
             *index = d->sample_count++;
@@ -706,7 +773,20 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
     if (r != VK_SUCCESS) return failure(step, "grow staged sampled images", r);
     d->samples = samples;
     d->sample_slots = slots;
-    if (preserve) swap_sample_slots(d, d->sample_count, slots - 1u);
+    uint32_t victim = preserve ? slots - 1u : d->sample_count;
+    const struct draw_image *old_image = &d->samples[victim].image;
+    enum m4_sample_image_event event = M4_SAMPLE_IMAGE_EVENTS;
+    if (!old_image->image) {
+        event = M4_SAMPLE_IMAGE_ALLOCATED;
+    } else if (i == UINT32_MAX && !reusable_sample_image(old_image, src, aspects, features)) {
+        const uint32_t replacement = sample_replacement_slot(d, victim, src, aspects, features);
+        event = replacement == victim ? M4_SAMPLE_IMAGE_REPLACED : M4_SAMPLE_IMAGE_REPLACEMENT_AVOIDED;
+        victim = replacement;
+    }
+    // Swapping only inactive slots preserves all descriptor indices already
+    // assigned in this submission. The chosen image is storage for a fresh
+    // upload, never a content hit for the new key.
+    swap_sample_slots(d, d->sample_count, victim);
     struct draw_sample *sample = &d->samples[d->sample_count];
     const struct dm_m4_draw_pixels *pixels = upload && upload->write_mip ? NULL : src->levels;
     if (upload && upload->materialize) {
@@ -733,6 +813,7 @@ static VkResult prepare_sample(struct dm_m4_draw *d, const struct dm_m4_draw_sam
         return r;
     }
     d->sample_image_bytes += sample->image.allocation_size;
+    if (event != M4_SAMPLE_IMAGE_EVENTS) m4_phase_sample_image(event);
     sample->key = key;
     sample->hash = hash;
     sample->upload = upload;

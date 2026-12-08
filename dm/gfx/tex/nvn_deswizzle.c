@@ -20,25 +20,49 @@ static const gob_segments g_segments[2] = {
     {{0, 64, 256, 320}, {0, 16, 32, 48, 128, 144, 160, 176}},
 };
 
+enum bl_move { BL_DECODE, BL_ENCODE, BL_ENCODE_CHANGED };
+
+static inline void store_changed_16(uint8_t *dst, const uint8_t *src) {
+    uint64_t lo, hi, old_lo, old_hi;
+    memcpy(&lo, src, 8);
+    memcpy(&hi, src + 8, 8);
+    memcpy(&old_lo, dst, 8);
+    memcpy(&old_hi, dst + 8, 8);
+    if (((lo ^ old_lo) | (hi ^ old_hi)) != 0) {
+        memcpy(dst, &lo, 8);
+        memcpy(dst + 8, &hi, 8);
+    }
+}
+
+static inline void store_changed_tail(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+    // Clipped segments cannot be read as full 16-byte pieces.
+    if (memcmp(dst, src, bytes) != 0) memcpy(dst, src, bytes);
+}
+
+// Select the operation before entering each segment loop so the ordinary
+// decode and blind encode still use only constant-size copies.
 // Copy one row using constant-sized operations, leaving a short segment only at a clipped edge.
-static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64_t block, const uint16_t x[4], int to_linear) {
+static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64_t block, const uint16_t x[4], enum bl_move op) {
     uint32_t nfull = bytes >> 4, tail = bytes & 15;
-    if (to_linear) {
+    if (op == BL_DECODE) {
         for (uint32_t j = 0; j < nfull; j++) memcpy(lin + (j << 4), bl + (j >> 2) * block + x[j & 3], 16);
         if (tail) memcpy(lin + (nfull << 4), bl + (nfull >> 2) * block + x[nfull & 3], tail);
-    } else {
+    } else if (op == BL_ENCODE) {
         for (uint32_t j = 0; j < nfull; j++) memcpy(bl + (j >> 2) * block + x[j & 3], lin + (j << 4), 16);
         if (tail) memcpy(bl + (nfull >> 2) * block + x[nfull & 3], lin + (nfull << 4), tail);
+    } else {
+        for (uint32_t j = 0; j < nfull; j++) store_changed_16(bl + (j >> 2) * block + x[j & 3], lin + (j << 4));
+        if (tail) store_changed_tail(bl + (nfull >> 2) * block + x[nfull & 3], lin + (nfull << 4), tail);
     }
 }
 
 // Finish each 512-byte GOB before jumping to the next block column. The linear
 // side is eight 64-byte runs, and only the block-linear side is permuted.
 static inline void move_bl_band(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t bytes, uint64_t block,
-                                const gob_segments *gob, int to_linear) {
+                                const gob_segments *gob, enum bl_move op) {
     const uint16_t x1 = gob->x[1], x2 = gob->x[2], x3 = gob->x[3];
     uint64_t col = 0;
-    if (to_linear) {
+    if (op == BL_DECODE) {
         for (uint32_t x = 0; x < bytes; x += 64, col += block) {
             const uint8_t *tile = bl + col;
             size_t row = x;
@@ -51,7 +75,7 @@ static inline void move_bl_band(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_
                 memcpy(dst + 48, src + x3, 16);
             }
         }
-    } else {
+    } else if (op == BL_ENCODE) {
         for (uint32_t x = 0; x < bytes; x += 64, col += block) {
             uint8_t *tile = bl + col;
             size_t row = x;
@@ -62,6 +86,19 @@ static inline void move_bl_band(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_
                 memcpy(dst + x1, src + 16, 16);
                 memcpy(dst + x2, src + 32, 16);
                 memcpy(dst + x3, src + 48, 16);
+            }
+        }
+    } else {
+        for (uint32_t x = 0; x < bytes; x += 64, col += block) {
+            uint8_t *tile = bl + col;
+            size_t row = x;
+            for (unsigned y = 0; y < 8; ++y, row += pitch) {
+                uint8_t *dst = tile + gob->y[y];
+                const uint8_t *src = lin + row;
+                store_changed_16(dst,      src);
+                store_changed_16(dst + x1, src + 16);
+                store_changed_16(dst + x2, src + 32);
+                store_changed_16(dst + x3, src + 48);
             }
         }
     }
@@ -99,7 +136,7 @@ int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
 
 // bl points at storage byte bl_at. A zero count moves the whole level.
 static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t first, uint32_t count,
-                uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch, int to_linear) {
+                uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch, enum bl_move op) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
     if (pitch < row_bytes || base < bl_at || first >= slices || count > slices - first) return -1;
@@ -124,37 +161,42 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t f
         size_t row = 0;
         uint32_t y = 0;
         for (; y < full_rows; y += 8, row += 8 * pitch) {
-            move_bl_band(bl + band, plane + row, pitch, full_bytes, block, gob, to_linear);
+            move_bl_band(bl + band, plane + row, pitch, full_bytes, block, gob, op);
             if (edge_bytes) {
                 uint8_t *tile = bl + band + edge_col;
                 size_t edge = row + full_bytes;
                 for (unsigned r = 0; r < 8; ++r, edge += pitch)
-                    move_bl_row(tile + gob->y[r], plane + edge, edge_bytes, block, gob->x, to_linear);
+                    move_bl_row(tile + gob->y[r], plane + edge, edge_bytes, block, gob->x, op);
             }
             band += ((y + 8) & block_rows_mask) ? 512 : next_block_row;
         }
         // Fewer than eight rows at the bottom, or a level narrower than one GOB.
         for (; y < rows; ++y, row += pitch) {
             const uint64_t p = (uint64_t)(y >> (3 + th)) * block_row + (uint64_t)((y & block_rows_mask) >> 3) * 512 + gob->y[y & 7];
-            move_bl_row(bl + zb + p, plane + row, row_bytes, block, gob->x, to_linear);
+            move_bl_row(bl + zb + p, plane + row, row_bytes, block, gob->x, op);
         }
     }
     return 0;
 }
 
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, void *dst, size_t dst_pitch) {
-    return move(d, level, layer, 0, 0, (uint8_t *)src, 0, (uint8_t *)dst, dst_pitch, 1);
+    return move(d, level, layer, 0, 0, (uint8_t *)src, 0, (uint8_t *)dst, dst_pitch, BL_DECODE);
 }
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, size_t src_pitch, void *dst) {
-    return move(d, level, layer, 0, 0, (uint8_t *)dst, 0, (uint8_t *)src, src_pitch, 0);
+    return move(d, level, layer, 0, 0, (uint8_t *)dst, 0, (uint8_t *)src, src_pitch, BL_ENCODE);
 }
 int nvn_deswizzle_slice(const nvn_texdesc *d, unsigned level, unsigned layer, unsigned slice,
                         const void *src, void *dst, size_t dst_pitch) {
-    return move(d, level, layer, slice, 1, (uint8_t *)src, 0, (uint8_t *)dst, dst_pitch, 1);
+    return move(d, level, layer, slice, 1, (uint8_t *)src, 0, (uint8_t *)dst, dst_pitch, BL_DECODE);
 }
 int nvn_swizzle_slice(const nvn_texdesc *d, unsigned level, unsigned layer, unsigned slice,
                       const void *src, size_t src_pitch, void *dst) {
-    return move(d, level, layer, slice, 1, (uint8_t *)dst, 0, (uint8_t *)src, src_pitch, 0);
+    return move(d, level, layer, slice, 1, (uint8_t *)dst, 0, (uint8_t *)src, src_pitch, BL_ENCODE);
+}
+int nvn_swizzle_changed(const nvn_texdesc *d, unsigned level, unsigned layer, unsigned first_slice, unsigned slice_count,
+                        const void *src, size_t src_pitch, void *dst) {
+    if (!slice_count) return -1;
+    return move(d, level, layer, first_slice, slice_count, (uint8_t *)dst, 0, (uint8_t *)src, src_pitch, BL_ENCODE_CHANGED);
 }
 
 // Every step-th block of every step-th block row of a level and layer (2D, one slice), from half a step in: the block in the middle of each step x step cell. nx x ny blocks, rows of
@@ -188,12 +230,12 @@ int nvn_deswizzle_tile(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32
     // The tile is one block row. Only the position within its GOB column varies with y.
     for (uint32_t y = 0; y < h; y++) {
         uint64_t offset = (uint64_t)(y >> 3) * 512 + gob->y[y & 7];
-        move_bl_row((uint8_t *)tile + offset, (uint8_t *)dst + (size_t)y * pitch, w, block, gob->x, 1);
+        move_bl_row((uint8_t *)tile + offset, (uint8_t *)dst + (size_t)y * pitch, w, block, gob->x, BL_DECODE);
     }
     *wb = w; *nrows = h;
     return 0;
 }
 // nvn_deswizzle with the storage given from byte src_at on (a sparse texture's mip tail gathered on its own): the level must lie at or after it
 int nvn_deswizzle_from(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint64_t src_at, void *dst, size_t dst_pitch) {
-    return move(d, level, layer, 0, 0, (uint8_t *)src, src_at, (uint8_t *)dst, dst_pitch, 1);
+    return move(d, level, layer, 0, 0, (uint8_t *)src, src_at, (uint8_t *)dst, dst_pitch, BL_DECODE);
 }

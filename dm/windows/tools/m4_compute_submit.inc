@@ -206,7 +206,7 @@ VkResult dm_m4_compute_submit(struct dm_m4_draw *d, const struct dm_m4_compute_i
         write_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
         write_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
     }
-    r = finish_recording(d, used, write_stages, write_access, step);
+    r = finish_recording(d, used, write_stages, write_access, total, step);
     if (r != VK_SUCCESS) return r;
     // Host barrier, fence and any non-coherent invalidation are complete.
     // Do not publish staged buffer or image results on a raw-read fault.

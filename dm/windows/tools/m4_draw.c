@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "m4_draw.h"
+#include "m4_draw_d16.h"
 #include "m4_phase.h"
 #include "m4_bytes_equal.h"
 
@@ -19,6 +20,7 @@
     X(QueueSubmit) X(WaitForFences) X(DeviceWaitIdle) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
     X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) \
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) X(GetQueryPoolResults) \
+    X(CmdWriteTimestamp) \
     X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) X(CreateImage) X(DestroyImage) \
     X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) \
     X(CreateSampler) X(DestroySampler) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
@@ -254,6 +256,7 @@ struct draw_sample_key {
     uint32_t id, kind;
     size_t layer_bytes, layer_stride;
     struct dm_m4_draw_sample_layout layout;
+    const char *(*shadow_writer)(void *, uint32_t, struct dm_m4_draw_mutable_pixels);
 };
 
 struct draw_sample {
@@ -263,6 +266,7 @@ struct draw_sample {
     const struct dm_m4_draw_pixels *pixels; // NULL for a direct-to-staging materializer
     uint8_t *snapshot;
     size_t snapshot_size;
+    uint64_t validated; // token for this snapshot, not shared with other views of its address
     struct draw_sample_key key;
     uint32_t hash, bucket;
     int resident;
@@ -320,6 +324,24 @@ struct compute_pipeline {
     uint64_t used;
 };
 
+struct draw_d16_buffer {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkDeviceSize capacity;
+};
+
+struct draw_d16 {
+    struct draw_d16_buffer raw[2];
+    VkDescriptorSetLayout set_layout;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+    uint64_t token, seeds, hits;
+    unsigned reference;
+    int available;
+};
+
 struct numeric_variant {
     VkShaderModule base, module;
     VkDescriptorSetLayout set;
@@ -353,6 +375,13 @@ struct gmem_candidate {
     uint32_t first, last;
 };
 
+enum { GMEM_IMPORT_REJECTIONS = 8 };
+
+struct gmem_rejection {
+    uintptr_t begin, end;
+    uint64_t retry_after;
+};
+
 struct dm_m4_draw {
     const struct dm_m4_device *device;
 #define DRAW_MEMBER(name) PFN_vk##name name;
@@ -360,6 +389,7 @@ struct dm_m4_draw {
     DM_M4_COMPUTE_VK(DRAW_MEMBER)
     DM_M4_MESH_VK(DRAW_MEMBER)
 #undef DRAW_MEMBER
+    PFN_vkCmdCopyBuffer CmdCopyBuffer;
     PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress;
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
     PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2;
@@ -383,6 +413,7 @@ struct dm_m4_draw {
     VkCommandBuffer cmd;
     VkFence fence;
     VkQueryPool occlusion;
+    VkQueryPool gpu_time;
     VkResult queue_error;
     int in_flight;
     VkDescriptorPool descriptor_pool;
@@ -412,9 +443,15 @@ struct dm_m4_draw {
     VkDeviceSize gmem_import_max_size;
     struct gmem_candidate *gmem_candidates;
     uint32_t gmem_candidate_capacity;
+    uintptr_t gmem_challenger_begin, gmem_challenger_end;
+    unsigned gmem_challenger_seen;
+    uint64_t gmem_promotion_epoch;
+    unsigned gmem_rejection_cursor;
+    struct gmem_rejection gmem_rejections[GMEM_IMPORT_REJECTIONS];
     uintptr_t gmem_private_begin, gmem_private_end;
     int coherent;
     struct draw_image colors[DM_M4_NVN_COLOR_TARGETS], depth;
+    struct draw_d16 d16;
     struct draw_image rate_image;
     struct draw_image blit_images[2];
     struct draw_sample *samples;
@@ -423,6 +460,7 @@ struct dm_m4_draw {
     uint32_t sample_lookup_capacity;
     VkDeviceSize sample_image_bytes;
     size_t sample_snapshot_bytes;
+    dm_m4_sample_watch sample_watch;
     struct draw_storage_image *storage_images;
     uint32_t storage_image_count, storage_image_capacity;
     struct draw_sampler *samplers;
@@ -452,6 +490,13 @@ static VkResult sampled_module(struct dm_m4_draw *d, const struct dm_m4_shader *
 #include "m4_compute_submit.inc"
 #include "m4_draw_numeric.inc"
 #include "m4_texture_blit.inc"
+
+void dm_m4_draw_watch_samples(struct dm_m4_draw *d, dm_m4_sample_watch watch)
+{
+    if (watch == d->sample_watch) return;
+    for (uint32_t i = 0; i < d->sample_slots; ++i) d->samples[i].validated = 0;
+    d->sample_watch = watch;
+}
 
 VkResult dm_m4_draw_create(struct dm_m4_draw **out, const struct dm_m4_device *device,
                            const struct dm_m4_draw_requirements *requirements, const char **step)
@@ -610,6 +655,15 @@ VkResult dm_m4_draw_create(struct dm_m4_draw **out, const struct dm_m4_device *d
         r = d->CreateDescriptorSetLayout(vk, &empty, NULL, &d->empty_set);
         if (r != VK_SUCCESS) goto fail;
     }
+    if (m4_phase_on() && device->timestamp_valid_bits) {
+        const VkQueryPoolCreateInfo timestamps = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2,
+        };
+        where = "create replay timing query pool";
+        r = d->CreateQueryPool(vk, &timestamps, NULL, &d->gpu_time);
+        if (r != VK_SUCCESS) goto fail;
+    }
+    d16_init(d);
     *out = d;
     return VK_SUCCESS;
 fail:
@@ -626,6 +680,8 @@ void dm_m4_draw_destroy(struct dm_m4_draw *d)
     if (d->command_pool) d->DestroyCommandPool(vk, d->command_pool, NULL);
     if (d->fence) d->DestroyFence(vk, d->fence, NULL);
     if (d->occlusion) d->DestroyQueryPool(vk, d->occlusion, NULL);
+    if (d->gpu_time) d->DestroyQueryPool(vk, d->gpu_time, NULL);
+    d16_release(d);
     if (d->descriptor_pool) d->DestroyDescriptorPool(vk, d->descriptor_pool, NULL);
     for (size_t i = 0; i < PIPELINE_CACHE_SIZE; ++i) destroy_pipeline(d, &d->pipelines[i]);
     if (d->empty_set) d->DestroyDescriptorSetLayout(vk, d->empty_set, NULL);

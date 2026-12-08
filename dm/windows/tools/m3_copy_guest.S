@@ -4,6 +4,31 @@
     ldr x16, [x19, #8 * \index]
     blr x16
     .endm
+    // The Python fixture supplies 128-byte GOB prefixes for mip 1 of
+    // layers 1 and 2. Write them after recording and verify them after replay.
+    .macro readback_sources action
+    ldr x9, [x20, #640]
+    add x9, x9, #0xc00
+    adrp x10, #0x1000
+    add x10, x10, #0x880
+    mov w11, #2
+1:  mov x12, #0
+2:  ldr x13, [x10, x12]
+    .ifc \action,install
+    str x13, [x9, x12]
+    .else
+    ldr x14, [x9, x12]
+    cmp x14, x13
+    b.ne fail
+    .endif
+    add x12, x12, #8
+    cmp x12, #0x80
+    b.lo 2b
+    add x9, x9, #0x800
+    add x10, x10, #0x80
+    subs w11, w11, #1
+    b.ne 1b
+    .endm
     stp x19, x20, [sp, #-16]!
     stp x21, x30, [sp, #-16]!
     sub sp, sp, #1024
@@ -308,6 +333,8 @@ texture_copy:
     mov w1, #1
     mov w2, #2
     call 42                      // TextureViewSetLayers
+    cmp w21, #7
+    b.hs texture_readback
     cmp w21, #6
     b.ne 1f
     add x0, x20, #656
@@ -545,3 +572,121 @@ check_blit_color:
     cmp w14, #2
     b.hi fail
     b check_next_pixel
+
+texture_readback:
+    add x0, x20, #64
+    call 36                      // MemoryPoolGetBufferAddress
+    add x9, x0, #2, lsl #12
+    add x9, x9, #0x400
+    str x9, [x20, #848]         // Guarded destination; copy starts 16 bytes in
+    mov w10, #0xa5a5
+    movk w10, #0xa5a5, lsl #16
+    mov x11, #0
+1:  str w10, [x9, x11]
+    add x11, x11, #4
+    cmp x11, #0x80
+    b.lo 1b
+    ldr x9, [x20, #640]
+    add x9, x9, #0xc00
+    mov w10, #0x1111
+    str w10, [x9, #28]          // Record-time first texel differs from replay
+
+    add x0, x20, #128
+    add x1, x20, #16
+    call 14                      // CommandBufferInitialize
+    cbz w0, fail
+    add x0, x20, #128
+    add x1, x20, #64
+    mov x2, #0x3000
+    mov x3, #0x400
+    call 15                      // AddCommandMemory
+    add x0, x20, #128
+    ldr x1, [x20, #640]
+    add x1, x1, #2, lsl #12
+    add x1, x1, #0x800
+    mov x2, #0x100
+    call 16                      // AddControlMemory
+    add x0, x20, #128
+    mov x1, #24
+    call 17                      // SetCopyRowStride: 8 bytes used, 16 padding
+    add x0, x20, #128
+    mov x1, #64
+    call 18                      // SetCopyImageStride
+    add x0, x20, #128
+    call 19                      // BeginRecording
+
+    add x3, x20, #816
+    mov w9, #3
+    mov w10, #1
+    stp w9, w10, [x3]           // NVNcopyRegion: (3,1,0), 2x2x2
+    mov w9, #2
+    stp wzr, w9, [x3, #8]
+    stp w9, w9, [x3, #16]
+    add x0, x20, #128
+    add x1, x20, #384
+    add x2, x20, #656
+    ldr x4, [x20, #848]
+    add x4, x4, #16
+    cmp w21, #8
+    b.ne 1f
+    adrp x4, #0x1000
+    add x4, x4, #0x800          // Readable NRO data, but not writable
+1:  mov w5, wzr
+    call 51                      // CopyTextureToBuffer
+    add x0, x20, #128
+    mov x1, xzr
+    call 17
+    add x0, x20, #128
+    mov x1, xzr
+    call 18
+    add x0, x20, #128
+    call 21                      // EndRecording
+    str x0, [x20, #648]
+    add x0, x20, #656
+    call 12                      // Reuse the view and region after recording
+    add x9, x20, #816
+    stp xzr, xzr, [x9]
+    str xzr, [x9, #16]
+
+    ldr x9, [x20, #848]
+    mov w10, #0xa5a5
+    movk w10, #0xa5a5, lsl #16
+    mov x11, #0
+1:  ldr w12, [x9, x11]         // Recording must not write any destination bytes
+    cmp w12, w10
+    b.ne fail
+    add x11, x11, #4
+    cmp x11, #0x80
+    b.lo 1b
+    readback_sources install
+
+    add x0, x20, #672
+    call 23                      // QueueBuilderSetDefaults
+    add x0, x20, #672
+    add x1, x20, #16
+    call 24                      // QueueBuilderSetDevice
+    add x0, x20, #736
+    add x1, x20, #672
+    call 25                      // QueueInitialize
+    cbz w0, fail
+    add x0, x20, #736
+    mov w1, #1
+    add x2, x20, #648
+    call 26                      // QueueSubmitCommands
+    add x0, x20, #736
+    call 28                      // QueueFinish
+
+    ldr x9, [x20, #848]
+    adrp x10, #0x1000
+    add x10, x10, #0x800
+    mov x11, #0
+1:  ldr x12, [x9, x11]
+    ldr x13, [x10, x11]         // Payload, row/image padding and outer guards
+    cmp x12, x13
+    b.ne fail
+    add x11, x11, #8
+    cmp x11, #0x80
+    b.lo 1b
+    readback_sources verify     // Readback must not write the source texture
+    mov w0, wzr
+    b done

@@ -490,8 +490,23 @@ class WindowsHost(unittest.TestCase):
             'nvnTextureBuilderSetLevels', 'nvnTextureViewSetLayers', 'nvnTextureBuilderSetFlags',
             'nvnTextureBuilderSetStride', 'nvnTextureViewSetFormat', 'nvnWindowBuilderSetDefaults',
             'nvnWindowBuilderSetDevice', 'nvnWindowBuilderSetTextures', 'nvnWindowInitialize', 'nvnWindowFinalize',
+            'nvnCommandBufferCopyTextureToBuffer',
         )
         raw = import_fixture(words, names, 0x2a00)
+        # Read back x=3..4, y=1..2 from mip 1 of array layers 1 and 2.
+        # Each pair straddles two 16-byte sectors in the Switch 2 GOB.
+        readback = bytearray(b'\xa5' * 0x80)
+        tiled = bytearray(b'\x6d' * 0x100)
+        for dst, left, right, pixels in (
+            (0x10, 0x1c, 0x50, (0x11223344, 0x55667788)),
+            (0x28, 0x2c, 0x60, (0x99aabbcc, 0xddeeff00)),
+            (0x50, 0x9c, 0xd0, (0x12345678, 0x87654321)),
+            (0x68, 0xac, 0xe0, (0x10203040, 0x50607080)),
+        ):
+            struct.pack_into('<II', readback, dst, *pixels)
+            struct.pack_into('<I', tiled, left, pixels[0])
+            struct.pack_into('<I', tiled, right, pixels[1])
+        raw[0x1800:0x1980] = readback + tiled
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             win = rewrite(root, words, 'windows-arm64', name='fixture', raw=raw)
@@ -520,6 +535,20 @@ class WindowsHost(unittest.TestCase):
                 run = subprocess.run(args, capture_output=True, text=True, timeout=30)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('Windows ARM64 fixture returned 0', run.stdout)
+            with self.subTest(mode='pitched readback sees submit-time texels and preserves guards'):
+                struct.pack_into('<I', bad, 0x1780, 7)
+                module.write_bytes(bad)
+                run = subprocess.run(args, capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('Windows ARM64 fixture returned 0', run.stdout)
+                self.assertIn('first headless submission: 1 command lists, 0 buffer-to-texture copies', run.stdout)
+            with self.subTest(mode='readback rejects readable but unwritable destination at submit'):
+                struct.pack_into('<I', bad, 0x1780, 8)
+                module.write_bytes(bad)
+                run = subprocess.run(args, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('nvnQueueSubmitCommands: texture-to-buffer copy: invalid destination span', run.stderr)
+                self.assertNotIn('first headless submission', run.stdout)
             if os.environ.get('DM_WINARM64_M4_WSI'):
                 with self.subTest(mode='Vulkan sRGB decoding, filtered scaling and BGRA writeback'):
                     shaders = root / 'blit-shaders'
