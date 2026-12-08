@@ -1,0 +1,29 @@
+#version 450
+// The three eager descriptor layouts in the captured compute sequence.
+layout(local_size_x=1) in;
+layout(binding=1) uniform sampler2D a;
+#if COUNT == 2 && ARRAY_LAST
+layout(binding=2) uniform sampler2DArray b;
+#else
+layout(binding=2) uniform sampler2D b;
+#endif
+#if COUNT == 4
+layout(binding=3) uniform sampler2D c;
+layout(binding=4) uniform sampler2DArray d;
+#endif
+layout(std430,binding=5) buffer Output { uint words[]; };
+// Two corners of each mip/layer. Gaps between bindings remain guest canaries.
+#define SAMPLE2D(s,i) for(int m=0;m<textureQueryLevels(s);++m) { ivec2 hi=textureSize(s,m)-1; for(int j=0;j<2;++j) words[1+32*i+2*m+j]=packUnorm4x8(texelFetch(s,j*hi,m)); }
+#define SAMPLE_ARRAY(s,i) { ivec3 hi=textureSize(s,0)-1; for(int l=0;l<=hi.z;++l) for(int j=0;j<2;++j) words[1+32*i+2*l+j]=packUnorm4x8(texelFetch(s,ivec3(j*hi.xy,l),0)); }
+void main(){
+    SAMPLE2D(a,0)
+#if COUNT == 2 && ARRAY_LAST
+    SAMPLE_ARRAY(b,1)
+#else
+    SAMPLE2D(b,1)
+#endif
+#if COUNT == 4
+    SAMPLE2D(c,2)
+    SAMPLE_ARRAY(d,3)
+#endif
+}
